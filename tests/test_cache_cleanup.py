@@ -358,3 +358,44 @@ class CacheCleanupTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(first.removed_jobs, 1)
         self.assertEqual(stats.eligible_jobs, 0)
         self.assertEqual(second.removed_jobs, 0)
+
+    async def test_archive_only_finishing_after_archive_removes_cache_immediately(self) -> None:
+        job, local = await self._job_with_cache(JobState.ANALYZED)
+        job.policy["archive_only"] = True
+        await self.repo.save(job)
+        await JobOrchestrator(self.repo).mark_planned(job)
+        service = CacheCleanupService(self.repo, self.downloads, retention_hours=24)
+        archive = ArchiveService(self.repo, ArchivePlanner(layout="clean"), MemoryArchiveTransport(), cache=service)
+        await archive.enqueue_job(await self.repo.get(job.id))
+        await archive.run_pending_once()
+        self.assertTrue(local.exists())
+
+        runner = JobRunner(self.repo, None, PublishExecutionEngine(self.repo, RecordingTransport()), cache=service)
+        completed = await runner.publish(await self.repo.get(job.id))
+
+        self.assertEqual(completed.state, JobState.SUCCEEDED)
+        self.assertFalse(local.exists())
+        self.assertFalse(local.parent.exists())
+
+    async def test_publish_scratch_is_purged_while_webdav_still_uploads(self) -> None:
+        job, local = await self._job_with_cache(JobState.ANALYZED)
+        publish_dir = local.parent / "publish"
+        publish_dir.mkdir(parents=True, exist_ok=True)
+        part = publish_dir / "split-part-1.mp4"
+        part.write_bytes(b"x" * 1024)
+        await JobOrchestrator(self.repo).mark_planned(job)
+        service = CacheCleanupService(self.repo, self.downloads, retention_hours=24)
+        archive = ArchiveService(self.repo, ArchivePlanner(layout="clean"), MemoryArchiveTransport(), cache=service)
+        await archive.enqueue_job(await self.repo.get(job.id))
+        runner = JobRunner(self.repo, None, PublishExecutionEngine(self.repo, RecordingTransport()), cache=service)
+
+        completed = await runner.publish(await self.repo.get(job.id))
+
+        self.assertEqual(completed.state, JobState.SUCCEEDED)
+        # Canonical file remains protected until WebDAV commits, while publish scratch is freed immediately
+        self.assertTrue(local.exists())
+        self.assertFalse(publish_dir.exists())
+
+        await archive.run_pending_once()
+        self.assertFalse(local.exists())
+        self.assertFalse(local.parent.exists())

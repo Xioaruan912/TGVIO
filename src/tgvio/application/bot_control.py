@@ -257,11 +257,13 @@ class BotControlService:
         queue = await self._repository.get_queue_control()
         counts = await self._repository.count_by_state(owner_id=self._owner_id)
         archive_counts = await self._repository.count_archive_packages_by_state(owner_id=self._owner_id)
+        failures = await self._repository.page_failures(owner_id=self._owner_id, page=0, page_size=1)
         cache = await self._cache.stats() if self._cache is not None else None
         free = _disk_free(self._baseline.download_dir)
         return {
             "queue_paused": bool(queue.paused),
             "jobs": {state.value: int(counts.get(state, 0)) for state in JobState},
+            "actionable_failures": int(failures.total),
             "archive": {
                 "enabled": self._baseline.archive_enabled,
                 "root": self._baseline.archive_root,

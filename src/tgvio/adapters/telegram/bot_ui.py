@@ -121,7 +121,7 @@ class BotUIRouter:
         status = await self._control.status()
         jobs = status["jobs"]
         running = sum(int(jobs.get(k, 0)) for k in _ACTIVE_STATES)
-        failed = int(jobs.get("failed", 0))
+        failed = int(status.get("actionable_failures", jobs.get("failed", 0)))
         succeeded = int(jobs.get("succeeded", 0))
         arc = status["archive"]
         arc_states = arc["states"]
@@ -156,13 +156,14 @@ class BotUIRouter:
                 lines.append(f"──────────────────\n📥 **草稿收集中**：已暂存 {media_cnt} 媒体 · {cap_cnt} 文字")
 
         jobs_badge = f" ({failed}异常)" if failed else (f" ({running})" if running else "")
+        jobs_entry = b"ui:jb:failed:0" if failed else b"ui:jb:running:0"
         buttons: list[list[Any]] = [
             [
                 Button.inline("🔒 禁转与频道挑选", b"ui:pk"),
                 Button.inline("✅ 结束收集" if collecting else "📥 开始收集", b"ui:col:toggle"),
             ],
             [
-                Button.inline(f"📋 任务队列{jobs_badge}", b"ui:jb:running:0"),
+                Button.inline(f"📋 任务队列{jobs_badge}", jobs_entry),
                 Button.inline("👤 来源账号与频道", b"ui:src"),
             ],
             [
@@ -183,8 +184,9 @@ class BotUIRouter:
         if not items:
             empty = {
                 "running": "当前没有进行中的任务。",
-                "failed": "没有异常任务，队列与网盘状态正常。",
-                "completed": "暂无已完成记录。",
+                "failed": "当前没有待处理的异常任务，队列与网盘状态正常。",
+                "completed": "今日暂无已完成记录，可切「历史」查看过往任务。",
+                "history": "暂无历史任务记录。",
             }.get(filter_key, "暂无任务记录。")
             lines.append(empty)
         else:
@@ -211,6 +213,7 @@ class BotUIRouter:
                 Button.inline(("● " if filter_key == "running" else "○ ") + "进行中", b"ui:jb:running:0"),
                 Button.inline(("● " if filter_key == "failed" else "○ ") + "异常", b"ui:jb:failed:0"),
                 Button.inline(("● " if filter_key == "completed" else "○ ") + "已完成", b"ui:jb:completed:0"),
+                Button.inline(("● " if filter_key == "history" else "○ ") + "历史", b"ui:jb:history:0"),
             ]
         ]
         if filter_key == "failed" and data["total"] > 0:

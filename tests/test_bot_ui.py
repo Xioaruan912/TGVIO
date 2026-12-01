@@ -343,6 +343,27 @@ class BotUITests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await router.handle_pending_text("+8613800138000"), "sent:+8613800138000")
         self.assertEqual(await router.handle_pending_text("12345"), "ok:12345")
 
+    async def test_home_uses_actionable_failures_instead_of_hidden_historical_failed(self) -> None:
+        class HiddenFailureControl(FakeBotControl):
+            async def status(self):
+                data = await super().status()
+                data["jobs"] = {"succeeded": 98, "failed": 1}
+                data["actionable_failures"] = 0
+                return data
+
+        control = HiddenFailureControl()
+        client = SimpleNamespace(send_message=lambda *a, **kw: None, add_event_handler=lambda *a, **kw: None)
+        router = BotUIRouter(client, control, allowed_users=(42,))
+        text, buttons = await router.render_home(42, 42)
+        self.assertIn("已完成 98", text)
+        self.assertNotIn("异常 1", text)
+        self.assertIn(b"ui:jb:running:0", _all_callbacks(buttons))
+        self.assertNotIn(b"ui:jb:failed:0", _all_callbacks(buttons))
+
+        # History tab exists in render_jobs
+        _jtext, jbtns = await router.render_jobs("history", 0)
+        self.assertIn(b"ui:jb:history:0", _all_callbacks(jbtns))
+
 
 if __name__ == "__main__":
     unittest.main()

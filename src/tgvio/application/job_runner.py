@@ -75,8 +75,8 @@ class JobRunner:
         if job.state not in {JobState.PLANNED, JobState.PUBLISHING}:
             return job
         if job.policy.get("archive_only"):
-            # Chosen in the web console: keep the files on the drive only. The
-            # archive was queued when the Job was planned; nothing is sent.
+            # Keep the files on WebDAV only. The archive was queued when the Job
+            # was planned; nothing is posted to Telegram.
             if job.state == JobState.PLANNED:
                 job = await self._repository.transition(
                     job.id, JobState.PUBLISHING, event_type="archive_only", detail="no channel post"
@@ -84,6 +84,7 @@ class JobRunner:
             result = await self._repository.transition(
                 job.id, JobState.SUCCEEDED, event_type="archive_only", detail="no channel post"
             )
+            result = await self._cleanup_job_cache(job.id, result)
             log_event(self._log, logging.INFO, "job.run.completed", job_id=job.id,
                       state=result.state.value, archive_only=True)
             return result
@@ -91,17 +92,8 @@ class JobRunner:
         if plan is None:
             raise RuntimeError(f"{job.state.value} job has no PublishPlan: {job.id}")
         result = await self._execution.execute(job, plan)
-        if result.state == JobState.SUCCEEDED and self._cache is not None:
-            try:
-                await self._cache.cleanup(force=True, job_ids=(job.id,))
-                result = await self._repository.get(job.id) or result
-            except Exception as exc:
-                # Local cleanup is retried by the periodic worker; it must not
-                # turn confirmed Telegram delivery into a publish failure.
-                log_event(
-                    self._log, logging.WARNING, "job.cache_cleanup.failed",
-                    job_id=job.id, exception_type=type(exc).__name__,
-                )
+        if result.state == JobState.SUCCEEDED:
+            result = await self._cleanup_job_cache(job.id, result)
         log_event(
             self._log,
             logging.INFO,
@@ -110,6 +102,30 @@ class JobRunner:
             state=result.state.value,
         )
         return result
+
+    async def _cleanup_job_cache(self, job_id: str, fallback: Job) -> Job:
+        if self._cache is None:
+            return fallback
+        try:
+            cleaned = await self._cache.cleanup(force=True, job_ids=(job_id,))
+            if cleaned.removed_bytes > 0:
+                log_event(
+                    self._log,
+                    logging.INFO,
+                    "job.cache.purged",
+                    "Local cache purged immediately after delivery confirmation",
+                    job_id=job_id,
+                    removed_bytes=cleaned.removed_bytes,
+                )
+            return await self._repository.get(job_id) or fallback
+        except Exception as exc:
+            # Local cleanup is retried by the periodic worker; it must not
+            # turn confirmed delivery into a publish failure.
+            log_event(
+                self._log, logging.WARNING, "job.cache_cleanup.failed",
+                job_id=job_id, exception_type=type(exc).__name__,
+            )
+            return fallback
 
     async def process(self, job: Job) -> Job:
         """Compatibility path used by tests/tools outside the durable dispatcher."""

@@ -119,6 +119,8 @@ class CacheCleanupService:
                 continue
             if await self._archive_blocks(job):
                 blocked += 1
+                if job.state == JobState.SUCCEEDED:
+                    removed_bytes += await self._reclaim_publish_scratch(job)
                 continue
             path = self._job_dir(job.id)
             size = await asyncio.to_thread(self._path_size, path)
@@ -149,6 +151,26 @@ class CacheCleanupService:
         if package.archive_policy == ArchivePolicy.REQUIRED:
             return True
         return archive_failure_waits_for_recovery(job, package)
+
+    async def _reclaim_publish_scratch(self, job: Job) -> int:
+        """Drop temporary Telegram split/transcode files once channel publish succeeds,
+        even while WebDAV is still uploading the canonical media."""
+
+        publish_dir = self._job_dir(job.id) / "publish"
+        if not publish_dir.is_dir() or publish_dir.is_symlink():
+            return 0
+        package = await self._repository.get_archive_package_for_job(job.id)
+        if package is not None:
+            resolved_publish = publish_dir.resolve()
+            for obj in package.objects:
+                try:
+                    if Path(obj.local_path).resolve().is_relative_to(resolved_publish):
+                        return 0
+                except OSError:
+                    return 0
+        size = await asyncio.to_thread(self._path_size, publish_dir)
+        await asyncio.to_thread(self._remove_tree, publish_dir)
+        return size
 
     def _age_due(self, job: Job) -> bool:
         if job.state == JobState.SUCCEEDED:
