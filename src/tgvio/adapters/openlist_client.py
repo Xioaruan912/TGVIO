@@ -10,13 +10,18 @@ from __future__ import annotations
 import asyncio
 from dataclasses import dataclass
 import hashlib
+import json
 import logging
+import re
 from typing import Any
 from urllib.parse import quote
 
 import aiohttp
 
+from tgvio.observability import log_event
+
 _ALIST_SALT = "https://github.com/alist-org/alist"
+_JSON_OBJ_RE = re.compile(r"\{.*\}", re.DOTALL)
 _NATIVE_OFFLINE_TOOLS = (
     "115 Cloud",
     "115 Open",
@@ -40,11 +45,13 @@ class OpenListApiError(RuntimeError):
         code: int = 500,
         raw_message: str = "",
         already_exists: bool = False,
+        needs_password: bool = False,
     ) -> None:
         super().__init__(message)
         self.code = int(code)
         self.raw_message = raw_message or message
         self.already_exists = bool(already_exists)
+        self.needs_password = bool(needs_password)
 
 
 @dataclass(frozen=True, slots=True)
@@ -80,31 +87,101 @@ def hash_openlist_password(password: str) -> str:
     return hashlib.sha256(f"{password}-{_ALIST_SALT}".encode("utf-8")).hexdigest()
 
 
-def translate_openlist_error(raw: str, *, code: int = 500) -> tuple[str, bool]:
-    """Translate raw 115 / OpenList error strings into clear Chinese guidance."""
+def _extract_115_detail(raw: str) -> tuple[str, int | None]:
+    """Extract clean ``error`` message and ``errno`` from a wrapped 115 JSON body."""
+
+    match = _JSON_OBJ_RE.search(raw or "")
+    if not match:
+        return ("", None)
+    try:
+        obj = json.loads(match.group(0))
+    except Exception:  # noqa: BLE001
+        return ("", None)
+    if not isinstance(obj, dict):
+        return ("", None)
+    detail = str(obj.get("error") or obj.get("msg") or "").strip()
+    errno_val = obj.get("errno")
+    try:
+        errno = int(errno_val) if errno_val is not None and str(errno_val).strip() else None
+    except (TypeError, ValueError):
+        errno = None
+    return (detail, errno)
+
+
+def classify_openlist_error(raw: str, *, code: int = 500) -> tuple[str, bool, bool]:
+    """Translate raw 115 / OpenList error strings into ``(message, already_exists, needs_password)``."""
 
     text = (raw or "").strip()
     low = text.lower()
-    already_exists = "10008" in low or "任务已存在" in text or "task already exist" in low
+    detail, errno = _extract_115_detail(text)
+    already_exists = errno == 10008 or "10008" in low or "任务已存在" in text or "task already exist" in low
     if already_exists:
-        return ("115 提示「任务已存在」（历史离线记录残留），可一键清理记录后重试。", True)
+        return ("115 提示「任务已存在」（历史离线记录残留），可一键清理记录后重试。", True, False)
     if "not a 115 share link" in low:
-        return ("这不是有效的 115 分享链接。", False)
+        return ("这不是有效的 115 分享链接。", False, False)
     if "not on a 115 storage" in low:
-        return ("目标目录不在 115 网盘挂载下，请检查路径配置。", False)
-    if "访问码" in text or "密码" in text or "receive_code" in low or "4100008" in low:
-        return ("115 分享提取码错误或缺失，请把带 4 位提取码的完整链接发过来。", False)
-    if "已取消" in text or "不存在" in text or "4100010" in low or "4100012" in low:
-        return ("该 115 分享链接已失效、被取消或已过期。", False)
+        return ("目标目录不在 115 网盘挂载下，请检查路径配置。", False, False)
+    if (
+        errno in {4100008, 4100012}
+        or "4100008" in low
+        or "4100012" in low
+        or "访问码" in text
+        or "密码" in text
+        or "receive_code" in low
+    ):
+        if errno == 4100012 or "请输入访问码" in text:
+            return ("该 115 分享需要 4 位访问码，请直接回复 4 位访问码或发送带提取码的完整链接。", False, True)
+        return ("115 分享访问码错误，请核对后直接回复正确的 4 位访问码。", False, True)
+    if (
+        errno in {4100024}
+        or "4100024" in low
+        or "违规" in text
+        or "禁止" in text
+    ):
+        suffix = f"（{detail}）" if detail else ""
+        return (f"该 115 分享因违规或限制无法访问{suffix}。", False, False)
+    if (
+        errno in {4100009, 4100010, 4100018, 4100026}
+        or "4100009" in low
+        or "4100010" in low
+        or "4100018" in low
+        or "4100026" in low
+        or "shared link invalid" in low
+        or "shared link not found" in low
+        or "已取消" in text
+        or "已过期" in text
+        or "不存在" in text
+    ):
+        suffix = f"（{detail}）" if detail else ""
+        return (f"该 115 分享链接已失效、被取消或已过期{suffix}。", False, False)
+    if (
+        errno in {99, 990001}
+        or "990001" in low
+        or "user not login" in low
+        or "bad cookie" in low
+        or "session exited" in low
+        or "kicked out" in low
+    ):
+        return ("PPEEopenlist 的 115 网盘登录态已失效，请先在 PPEEopenlist 重新登录 115。", False, False)
     if "simplehttp tool does not support" in low:
-        return ("目标目录未启用 115 Cloud 离线下载工具。", False)
+        return ("目标目录未启用 115 Cloud 离线下载工具。", False, False)
     if "permission" in low or code == 403:
-        return ("当前 OpenList 账号没有该目录的写入权限。", False)
+        return ("当前 OpenList 账号没有该目录的写入权限。", False, False)
     if code == 401:
-        return ("OpenList 登录凭据校验失败，请检查账号和密码配置。", False)
+        return ("OpenList 登录凭据校验失败，请检查账号和密码配置。", False, False)
+    if detail:
+        code_tag = f" (errno={errno})" if errno else ""
+        return (f"115 返回错误：{detail}{code_tag}", False, False)
     if text:
-        return (text[:180], False)
-    return (f"PPEEopenlist 请求失败（HTTP {code}）", False)
+        return (text[:180], False, False)
+    return (f"PPEEopenlist 请求失败（HTTP {code}）", False, False)
+
+
+def translate_openlist_error(raw: str, *, code: int = 500) -> tuple[str, bool]:
+    """Translate raw 115 / OpenList error strings into ``(message, already_exists)``."""
+
+    msg, already, _needs_pwd = classify_openlist_error(raw, code=code)
+    return (msg, already)
 
 
 class PPEEOpenListClient:
@@ -172,8 +249,16 @@ class PPEEOpenListClient:
                 raise OpenListApiError(f"无法连接 PPEEopenlist（{type(exc).__name__}）", code=502) from exc
             code = int(body.get("code") or 500)
             if code != 200:
-                msg, already = translate_openlist_error(str(body.get("message") or ""), code=code)
-                raise OpenListApiError(msg, code=code, raw_message=str(body.get("message") or ""), already_exists=already)
+                raw_msg = str(body.get("message") or "")
+                msg, already, needs_pwd = classify_openlist_error(raw_msg, code=code)
+                log_event(self._log, logging.WARNING, "openlist.auth.failed", api_code=code, reason=msg[:120])
+                raise OpenListApiError(
+                    msg,
+                    code=code,
+                    raw_message=raw_msg,
+                    already_exists=already,
+                    needs_password=needs_pwd,
+                )
             token = str((body.get("data") or {}).get("token") or "").strip()
             if not token:
                 raise OpenListApiError("OpenList 登录成功但未返回令牌", code=502)
@@ -204,10 +289,24 @@ class PPEEOpenListClient:
                         try:
                             body = await resp.json(content_type=None)
                         except Exception:  # noqa: BLE001
+                            log_event(
+                                self._log,
+                                logging.WARNING,
+                                "openlist.api.bad_response",
+                                api_path=api_path.split("?", 1)[0],
+                                http_status=resp.status,
+                            )
                             raise OpenListApiError(f"PPEEopenlist 返回异常响应（HTTP {resp.status}）", code=resp.status) from None
                 except OpenListApiError:
                     raise
                 except Exception as exc:  # noqa: BLE001
+                    log_event(
+                        self._log,
+                        logging.WARNING,
+                        "openlist.api.transport_error",
+                        api_path=api_path.split("?", 1)[0],
+                        exception_type=type(exc).__name__,
+                    )
                     raise OpenListApiError(f"请求 PPEEopenlist 失败：{type(exc).__name__}", code=502) from exc
 
                 code = int(body.get("code") or 500)
@@ -216,8 +315,26 @@ class PPEEOpenListClient:
                     continue
                 if code != 200:
                     raw_msg = str(body.get("message") or "")
-                    msg, already = translate_openlist_error(raw_msg, code=code)
-                    raise OpenListApiError(msg, code=code, raw_message=raw_msg, already_exists=already)
+                    msg, already, needs_pwd = classify_openlist_error(raw_msg, code=code)
+                    detail, errno = _extract_115_detail(raw_msg)
+                    log_event(
+                        self._log,
+                        logging.WARNING,
+                        "openlist.api.error",
+                        api_path=api_path.split("?", 1)[0],
+                        api_code=code,
+                        errno=errno,
+                        detail=(detail or raw_msg)[:140],
+                        already_exists=already,
+                        needs_code=needs_pwd,
+                    )
+                    raise OpenListApiError(
+                        msg,
+                        code=code,
+                        raw_message=raw_msg,
+                        already_exists=already,
+                        needs_password=needs_pwd,
+                    )
                 return body.get("data")
         raise OpenListApiError("OpenList 会话认证失败", code=401)
 
@@ -237,6 +354,7 @@ class PPEEOpenListClient:
                 "path": path or self._cinema_path,
                 "dir": dir_id,
             },
+            timeout_seconds=45.0,
         )
         raw_items = (data or {}).get("items") or []
         items = tuple(

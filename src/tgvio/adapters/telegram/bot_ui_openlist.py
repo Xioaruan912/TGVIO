@@ -30,12 +30,15 @@ from tgvio.adapters.telegram.bot_ui_pick import fmt_bytes
 from tgvio.domain.ppee_links import (
     ParsedMagnet,
     Share115Link,
+    extract_share_password_reply,
+    has_ppee_cloud_links,
     parse_115_share_links,
     parse_adult_code,
     parse_magnets,
     recommend_target_library,
     suggest_cinema_folder,
 )
+from tgvio.observability import log_event
 
 _CACHE_TTL_SECONDS = 3600.0
 _CACHE_MAX_ENTRIES = 50
@@ -86,6 +89,7 @@ class BotOpenListUI:
         self._magnets: dict[str, tuple[float, _MagnetSession]] = {}
         self._searches: dict[str, tuple[float, _SearchSession]] = {}
         self._awaiting_search: set[int] = set()
+        self._awaiting_share_pwd: dict[int, tuple[float, Share115Link]] = {}
         self._log = logging.getLogger("tgvio.telegram.openlist_ui")
 
     @property
@@ -226,28 +230,92 @@ class BotOpenListUI:
         return True
 
     async def _open_share_card(self, chat_id: int, share: Share115Link) -> None:
+        cid = int(chat_id)
         progress = await self._client.send_message(
             chat_id,
             f"🔍 正在解析 115 分享（`{share.code}`）…",
             link_preview=False,
         )
+        log_event(
+            self._log,
+            logging.INFO,
+            "openlist.share.peek_start",
+            share_code=share.code,
+            has_code=bool(share.password),
+            from_tail=share.password_from_tail,
+        )
+        active_share = share
         try:
-            peek = await self._ol.peek_115_share(share.canonical_url)
+            peek = await self._ol.peek_115_share(active_share.canonical_url)
         except OpenListApiError as exc:
-            await self._edit_or_send(chat_id, progress, f"⚠️ 115 分享解析失败：{exc}", None)
-            return
+            # If a tail fragment like #2025 was mistaken for a password on a public share, retry once without password
+            if exc.needs_password and active_share.password and active_share.password_from_tail:
+                fallback = Share115Link(
+                    code=active_share.code,
+                    password="",
+                    url=active_share.url,
+                    raw_hint=active_share.raw_hint,
+                )
+                try:
+                    peek = await self._ol.peek_115_share(fallback.canonical_url)
+                    active_share = fallback
+                except OpenListApiError as retry_exc:
+                    exc = retry_exc
+                else:
+                    exc = None  # type: ignore[assignment]
+            if exc is not None:
+                log_event(
+                    self._log,
+                    logging.WARNING,
+                    "openlist.share.peek_failed",
+                    share_code=active_share.code,
+                    has_code=bool(active_share.password),
+                    api_code=exc.code,
+                    needs_code=exc.needs_password,
+                    reason=str(exc)[:140],
+                )
+                if exc.needs_password:
+                    self._awaiting_share_pwd[cid] = (time.monotonic(), active_share)
+                    hint = "未识别到提取码" if not active_share.password else "识别到的提取码未能通过校验"
+                    await self._edit_or_send(
+                        chat_id,
+                        progress,
+                        f"🔑 **115 分享（`{active_share.code}`）需要访问码**\n"
+                        f"状态：{hint}\n"
+                        "请直接回复 **4 位访问码**（例如 `ab12`），或重新发送带提取码的完整链接。",
+                        [[Button.inline("✕ 取消", b"ui:ol:s:pwc")]],
+                    )
+                    return
+                await self._edit_or_send(chat_id, progress, f"⚠️ 115 分享解析失败：{exc}", None)
+                return
         except Exception as exc:  # noqa: BLE001
-            self._log.warning("openlist.share_peek.failed type=%s", type(exc).__name__)
+            log_event(
+                self._log,
+                logging.WARNING,
+                "openlist.share.peek_exception",
+                share_code=active_share.code,
+                exception_type=type(exc).__name__,
+            )
             await self._edit_or_send(chat_id, progress, "⚠️ 115 分享解析失败，请稍后重试。", None)
             return
 
+        self._awaiting_share_pwd.pop(cid, None)
         if not peek.items:
+            log_event(self._log, logging.INFO, "openlist.share.peek_empty", share_code=active_share.code, count=peek.count)
             await self._edit_or_send(chat_id, progress, "⚠️ 该 115 分享目录为空，没有可转存的文件。", None)
             return
 
-        hints = [share.raw_hint, peek.title, *(item.name for item in peek.items[:15])]
+        hints = [active_share.raw_hint, peek.title, *(item.name for item in peek.items[:15])]
         recommended = recommend_target_library(hints)
-        session = _ShareSession(link=share, peek=peek, recommended=recommended)
+        log_event(
+            self._log,
+            logging.INFO,
+            "openlist.share.peek_ok",
+            share_code=active_share.code,
+            items=len(peek.items),
+            recommended=recommended,
+        )
+        session = _ShareSession(link=active_share, peek=peek, recommended=recommended)
         token = self._prune_and_put(self._shares, session)
         text, buttons = self._render_share_card(token, session)
         await self._edit_or_send(chat_id, progress, text, buttons)
@@ -303,11 +371,32 @@ class BotOpenListUI:
 
     async def handle_pending_text(self, chat_id: int, raw_text: str) -> bool:
         cid = int(chat_id)
-        if cid not in self._awaiting_search:
-            return False
-        self._awaiting_search.discard(cid)
-        await self.search_and_reply(cid, raw_text)
-        return True
+        if cid in self._awaiting_search:
+            self._awaiting_search.discard(cid)
+            await self.search_and_reply(cid, raw_text)
+            return True
+        pending_entry = self._awaiting_share_pwd.get(cid)
+        if pending_entry is not None:
+            ts, pending_share = pending_entry
+            if time.monotonic() - ts > 600.0:
+                self._awaiting_share_pwd.pop(cid, None)
+                return False
+            # If the user sent a brand new link, clear the pending password prompt and let normal parsing run
+            if has_ppee_cloud_links(raw_text):
+                self._awaiting_share_pwd.pop(cid, None)
+                return False
+            code_reply = extract_share_password_reply(raw_text)
+            if code_reply:
+                self._awaiting_share_pwd.pop(cid, None)
+                updated = Share115Link(
+                    code=pending_share.code,
+                    password=code_reply,
+                    url=pending_share.url,
+                    raw_hint=pending_share.raw_hint,
+                )
+                await self._open_share_card(cid, updated)
+                return True
+        return False
 
     # -------------------------------------------------------------- renderers
     def _render_share_card(self, token: str, session: _ShareSession) -> tuple[str, list[list[Any]]]:
@@ -561,16 +650,20 @@ class BotOpenListUI:
         if sub == "f":
             return await self._handle_search_action(chat_id, parts[1:], event)
         if sub == "s":
-            return await self._handle_share_action(parts[1:], event)
+            return await self._handle_share_action(chat_id, parts[1:], event)
         if sub == "m":
             return await self._handle_magnet_action(parts[1:], event)
         return ("", None, False)
 
     async def _handle_share_action(
         self,
+        chat_id: int,
         parts: list[str],
         event,
     ) -> tuple[str, tuple[str, list[list[Any]]] | None, bool]:
+        if parts and parts[0] == "pwc":
+            self._awaiting_share_pwd.pop(int(chat_id), None)
+            return ("已取消", ("已取消输入 115 访问码。", [[Button.inline("⌂ 返回控制台", b"ui:home")]]), False)
         if len(parts) < 2:
             return ("", None, False)
         act, token = parts[0], parts[1]
@@ -663,12 +756,36 @@ class BotOpenListUI:
                     dir_id=cur_dir,
                 )
             except OpenListApiError as exc:
+                log_event(
+                    self._log,
+                    logging.WARNING,
+                    "openlist.share.save_failed",
+                    share_code=session.link.code,
+                    target=target_key,
+                    api_code=exc.code,
+                    reason=str(exc)[:140],
+                )
                 session.status_note = f"⚠️ 转存失败：{exc}"
                 return ("", self._render_share_card(token, session), True)
             except Exception as exc:  # noqa: BLE001
-                self._log.warning("openlist.share_save.failed type=%s", type(exc).__name__)
+                log_event(
+                    self._log,
+                    logging.WARNING,
+                    "openlist.share.save_exception",
+                    share_code=session.link.code,
+                    target=target_key,
+                    exception_type=type(exc).__name__,
+                )
                 session.status_note = f"⚠️ 转存失败（{type(exc).__name__}）"
                 return ("", self._render_share_card(token, session), True)
+            log_event(
+                self._log,
+                logging.INFO,
+                "openlist.share.save_ok",
+                share_code=session.link.code,
+                target=target_key,
+                saved=saved,
+            )
             follow = (
                 "✨ PPEEopenlist 已触发 TMDB 海报与自动整理命名"
                 if target_key == "cinema"
@@ -750,14 +867,39 @@ class BotOpenListUI:
                     mark_organize=mark_org,
                 )
             except OpenListApiError as exc:
+                log_event(
+                    self._log,
+                    logging.WARNING,
+                    "openlist.magnet.submit_failed",
+                    target=target_key,
+                    count=len(chosen),
+                    api_code=exc.code,
+                    already_exists=exc.already_exists,
+                    reason=str(exc)[:140],
+                )
                 session.status_note = f"⚠️ 提交失败：{exc}"
                 if exc.already_exists:
                     session.retry_clean_target = target_code
                 return ("", self._render_magnet_card(token, session), True)
             except Exception as exc:  # noqa: BLE001
-                self._log.warning("openlist.offline.failed type=%s", type(exc).__name__)
+                log_event(
+                    self._log,
+                    logging.WARNING,
+                    "openlist.magnet.submit_exception",
+                    target=target_key,
+                    count=len(chosen),
+                    exception_type=type(exc).__name__,
+                )
                 session.status_note = f"⚠️ 提交离线失败（{type(exc).__name__}）"
                 return ("", self._render_magnet_card(token, session), True)
+            log_event(
+                self._log,
+                logging.INFO,
+                "openlist.magnet.submit_ok",
+                target=target_key,
+                submitted=res.submitted,
+                tool=res.tool,
+            )
 
             tail = (
                 "✨ 115 云端离线完成后，PPEEopenlist 将自动 TMDB 整理命名与配海报"

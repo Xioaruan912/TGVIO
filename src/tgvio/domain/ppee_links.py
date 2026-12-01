@@ -14,15 +14,21 @@ from dataclasses import dataclass
 import re
 from urllib.parse import parse_qs, unquote_plus, urlsplit
 
+_INVISIBLE_RE = re.compile(r"[\u200b\u200c\u200d\ufeff\u2060]+")
+
 _SHARE_URL_RE = re.compile(
-    r"(https?://(?:115(?:cdn)?\.com|anxia\.com)/s/([a-z0-9]+)([^\s<>\"'，。！？、）】\]]*)?)",
+    r"(?<![a-z0-9.-])((?:https?://)?(?:(?:www|m|v)\.)?(?:115(?:cdn|an|vod)?\.com|anxia\.com)/s/([a-z0-9]+)([^\s<>\"'，。！？、）】\]]*)?)",
     re.IGNORECASE,
 )
-_SHARE_PASS_RE = re.compile(
-    r"(?:password=|pwd=|提取码|访问码|密码)[\s:：=]*([a-z0-9]{4})\b",
+_SHARE_QUERY_PASS_RE = re.compile(
+    r"(?<![a-z0-9_])(?:password|pwd|pass|receive_code|code)=([a-z0-9]{4})(?![a-z0-9])",
     re.IGNORECASE,
 )
-_SHARE_TAIL_RE = re.compile(r"^[#?]([a-zA-Z0-9]{4})(?:[^a-zA-Z0-9]|$)")
+_SHARE_LABEL_PASS_RE = re.compile(
+    r"(?:提取码|访问码|取码|密码|口令)[\s:：=为是`\"'*「『【\[(\u3000]*([a-z0-9]{4})(?![a-z0-9])",
+    re.IGNORECASE,
+)
+_SHARE_TAIL_RE = re.compile(r"(?:^[#?]|#)([a-zA-Z0-9]{4})(?:[&#?]|$)")
 
 _MAGNET_RE = re.compile(
     r"magnet:\?[^\s\"'<>]*xt=urn:btih:([a-z0-9]{32,40})[^\s\"'<>]*",
@@ -88,6 +94,7 @@ class Share115Link:
     password: str
     url: str
     raw_hint: str = ""
+    password_from_tail: bool = False
 
     @property
     def canonical_url(self) -> str:
@@ -123,51 +130,92 @@ def parse_size_bytes(text: str | None) -> int | None:
         return None
 
 
+def extract_share_password_reply(text: str | None) -> str:
+    """Extract a 4-char 115 access code from a user's standalone reply message."""
+
+    raw = _INVISIBLE_RE.sub("", text or "").strip()
+    if not raw:
+        return ""
+    stripped = raw.strip("`\"'*「」『』【】[]()（） \t\r\n")
+    if re.fullmatch(r"[a-z0-9]{4}", stripped, re.IGNORECASE):
+        return stripped.lower()
+    pm = _SHARE_QUERY_PASS_RE.search(raw) or _SHARE_LABEL_PASS_RE.search(raw)
+    return pm.group(1).lower() if pm else ""
+
+
 def parse_115_share_links(text: str | None) -> list[Share115Link]:
     """Extract all 115 share links and their access codes from pasted text."""
 
-    raw = (text or "").strip()
+    raw = _INVISIBLE_RE.sub("", text or "").strip()
     if not raw:
         return []
     matches = list(_SHARE_URL_RE.finditer(raw))
     if not matches:
         return []
-    seen: set[str] = set()
+    by_code: dict[str, int] = {}
     results: list[Share115Link] = []
     for idx, match in enumerate(matches):
         code = match.group(2)
-        if code.lower() in seen:
-            continue
-        seen.add(code.lower())
+        code_key = code.lower()
         full_url = match.group(1).rstrip(".,;:!?)]}>\"'")
+        if not full_url.lower().startswith(("http://", "https://")):
+            full_url = f"https://{full_url}"
         tail = match.group(3) or ""
-        # Bound password lookahead to the slice before the next share link to avoid cross-talk
+        # Bound password lookahead/lookbehind to avoid cross-talk between adjacent share links
+        line_start = raw.rfind("\n", 0, match.start()) + 1
+        prev_end = matches[idx - 1].end() if idx > 0 else 0
         next_start = matches[idx + 1].start() if idx + 1 < len(matches) else len(raw)
-        segment = raw[match.start() : min(next_start, match.end() + 120)]
+        after_seg = raw[match.start() : min(next_start, match.end() + 300)]
+        before_start = max(0, match.start() - 120) if idx == 0 else max(prev_end, line_start)
+        before_seg = raw[before_start : match.start()]
+
         password = ""
-        pm = _SHARE_PASS_RE.search(full_url) or _SHARE_PASS_RE.search(segment)
+        from_tail = False
+        pm = (
+            _SHARE_QUERY_PASS_RE.search(full_url)
+            or _SHARE_LABEL_PASS_RE.search(after_seg)
+            or _SHARE_QUERY_PASS_RE.search(after_seg)
+            or _SHARE_LABEL_PASS_RE.search(before_seg)
+        )
         if pm:
             password = pm.group(1).lower()
         else:
             tm = _SHARE_TAIL_RE.search(tail)
             if tm:
                 password = tm.group(1).lower()
+                from_tail = True
+
         # Extract surrounding text on the same line or preceding line as title hint
-        line_start = raw.rfind("\n", 0, match.start()) + 1
         hint = raw[line_start : match.start()].strip(" ：:|-–—")
         if not hint and line_start > 1:
             prev_start = raw.rfind("\n", 0, line_start - 1) + 1
             prev_line = raw[prev_start : line_start - 1].strip()
             if not _SHARE_URL_RE.search(prev_line):
                 hint = prev_line[:120]
-        results.append(
-            Share115Link(
-                code=code,
-                password=password,
-                url=full_url,
-                raw_hint=hint[:120],
-            )
+        candidate = Share115Link(
+            code=code,
+            password=password,
+            url=full_url,
+            raw_hint=hint[:120],
+            password_from_tail=from_tail,
         )
+        existing_idx = by_code.get(code_key)
+        if existing_idx is not None:
+            prev = results[existing_idx]
+            # Upgrade an earlier passwordless/tail-only entry if a later duplicate (e.g. TG hyperlink entity) has an explicit password
+            use_new_pwd = bool(candidate.password) and (
+                not prev.password or (prev.password_from_tail and not candidate.password_from_tail)
+            )
+            results[existing_idx] = Share115Link(
+                code=prev.code,
+                password=candidate.password if use_new_pwd else prev.password,
+                url=candidate.url if use_new_pwd else prev.url,
+                raw_hint=prev.raw_hint or candidate.raw_hint,
+                password_from_tail=candidate.password_from_tail if use_new_pwd else prev.password_from_tail,
+            )
+            continue
+        by_code[code_key] = len(results)
+        results.append(candidate)
     return results
 
 

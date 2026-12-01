@@ -10,13 +10,16 @@ from tgvio.adapters.openlist_client import (
     OpenListApiError,
     Share115Item,
     Share115Peek,
+    classify_openlist_error,
     hash_openlist_password,
     translate_openlist_error,
 )
 from tgvio.adapters.telegram.bot_ui import BotUIRouter
 from tgvio.adapters.telegram.bot_ui_openlist import BotOpenListUI
+from tgvio.adapters.telegram.intake_runtime import TelethonIntakeRuntime
 from tgvio.config import Settings
 from tgvio.domain.ppee_links import (
+    extract_share_password_reply,
     has_ppee_cloud_links,
     is_adult_content,
     parse_115_share_links,
@@ -44,6 +47,48 @@ class PPEELinkParserTests(unittest.TestCase):
         self.assertEqual(shares[1].password, "9k8m")
         self.assertEqual(shares[2].code, "sw0pub00001")
         self.assertEqual(shares[2].password, "")
+
+    def test_parses_115_real_world_chinese_copy_variants_and_upgrades_duplicates(self) -> None:
+        # Chinese text directly attached after 4-char password (Python \b bug regression)
+        s1 = parse_115_share_links("https://115.com/s/sw1aaabbbcc 访问码：ab12复制这段内容，可在115App中打开")
+        self.assertEqual([(x.code, x.password) for x in s1], [("sw1aaabbbcc", "ab12")])
+
+        # Wrapped brackets / backticks / bold / 为 / receive_code / invisible chars
+        s2 = parse_115_share_links("https://115cdn.com/s/sw2aaabbbcc\u200b 提取码：【Q8W2】")
+        self.assertEqual([(x.code, x.password) for x in s2], [("sw2aaabbbcc", "q8w2")])
+        s3 = parse_115_share_links("提取码: `z9x8`\nhttps://115an.com/s/sw3aaabbbcc")
+        self.assertEqual([(x.code, x.password) for x in s3], [("sw3aaabbbcc", "z9x8")])
+        s4 = parse_115_share_links("115.com/s/sw4aaabbbcc#zz99")
+        self.assertEqual([(x.code, x.password, x.password_from_tail) for x in s4], [("sw4aaabbbcc", "zz99", True)])
+
+        # Fragment title like #2025电影名 or #Dune.2024 must NOT be mistaken for a password
+        s5 = parse_115_share_links("https://115cdn.com/s/sw5aaabbbcc#2025电影名")
+        self.assertEqual([(x.code, x.password) for x in s5], [("sw5aaabbbcc", "")])
+        s6 = parse_115_share_links("https://115cdn.com/s/sw6aaabbbcc#Dune.2024\n无码：2025")
+        self.assertEqual([(x.code, x.password) for x in s6], [("sw6aaabbbcc", "")])
+
+        # Duplicate share code (truncated visible link + full Telegram hyperlink entity) upgrades password
+        merged = parse_115_share_links(
+            "沙丘 4K https://115cdn.com/s/swh7wy33no3\n"
+            "https://115cdn.com/s/swh7wy33no3?password=ra50#"
+        )
+        self.assertEqual(len(merged), 1)
+        self.assertEqual(merged[0].password, "ra50")
+        self.assertIn("沙丘", merged[0].raw_hint)
+        self.assertEqual(extract_share_password_reply("`Ra50`"), "ra50")
+        self.assertEqual(extract_share_password_reply("访问码：q8w2复制"), "q8w2")
+
+        # 115 JSON error classification
+        msg12, already12, need12 = classify_openlist_error(
+            '{"state":false,"error":"请输入访问码","errno":4100012}: unexpected error',
+            code=502,
+        )
+        self.assertFalse(already12)
+        self.assertTrue(need12)
+        self.assertIn("访问码", msg12)
+        msg24, _, need24 = classify_openlist_error('{"state":false,"error":"分享涉嫌违规","errno":4100024}', code=502)
+        self.assertFalse(need24)
+        self.assertIn("违规", msg24)
 
     def test_parses_adult_codes_and_avoids_false_positives_on_regular_movies(self) -> None:
         code1, tags1 = parse_adult_code("[4K] SSIS-816-C 中文字幕 破解")
@@ -296,6 +341,104 @@ class BotOpenListUITests(unittest.IsolatedAsyncioTestCase):
         for row in home_btns:
             for btn in row:
                 self.assertLessEqual(len(btn.data), 64)
+
+    async def test_115_share_prompts_for_missing_password_and_recovers_on_reply(self) -> None:
+        peek_links: list[str] = []
+
+        class FakeOpenList:
+            cinema_path = "/115/影视库"
+            adult_path = "/115/Yello/长视频"
+            shorts_path = "/115/Yello/短视频"
+
+            def path_for(self, key: str) -> str:
+                return self.adult_path if key == "adult" else self.cinema_path
+
+            def label_for(self, key: str) -> str:
+                return "🔞 Yello/长视频" if key == "adult" else "🎬 影视库"
+
+            async def peek_115_share(self, link: str, *, path: str | None = None, dir_id: str = ""):
+                del path, dir_id
+                peek_links.append(link)
+                if "password=ra50" not in link:
+                    raise OpenListApiError("请输入访问码", code=502, needs_password=True)
+                return Share115Peek(
+                    code="swh7wy33no3",
+                    password="ra50",
+                    title="沙丘：预言",
+                    count=1,
+                    items=(Share115Item("3035", "沙丘：预言", True, 1024**3),),
+                )
+
+        edits: list[str] = []
+
+        class FakeClient:
+            async def send_message(self, chat_id, text, *, buttons=None, link_preview=False):
+                del chat_id, text, buttons, link_preview
+                return SimpleNamespace(id=701)
+
+            async def edit_message(self, chat_id, msg_id, text, *, buttons=None, link_preview=False):
+                del chat_id, msg_id, buttons, link_preview
+                edits.append(text)
+
+        ui = BotOpenListUI(FakeClient(), FakeOpenList())
+        await ui.handle_cloud_links(42, "https://115cdn.com/s/swh7wy33no3")
+        self.assertIn("需要访问码", edits[-1])
+
+        # User replies with the 4-char access code -> automatically retries and renders share card
+        consumed = await ui.handle_pending_text(42, "ra50")
+        self.assertTrue(consumed)
+        self.assertIn("沙丘：预言", edits[-1])
+        self.assertEqual(peek_links[-1], "https://115cdn.com/s/swh7wy33no3?password=ra50")
+
+    async def test_extract_cloud_text_includes_telegram_hyperlink_entities_and_buttons(self) -> None:
+        msg = SimpleNamespace(
+            entities=[
+                SimpleNamespace(url="https://115cdn.com/s/swh7wy33no3?password=ra50#"),
+            ],
+            reply_markup=SimpleNamespace(
+                rows=[
+                    SimpleNamespace(
+                        buttons=[SimpleNamespace(url="https://115.com/s/sw9xyz67890?password=ab12")],
+                    )
+                ]
+            ),
+        )
+        combined = TelethonIntakeRuntime._extract_cloud_text(msg, "🎬 沙丘 4K 点击转存")
+        shares = parse_115_share_links(combined)
+        self.assertEqual([(s.code, s.password) for s in shares], [("swh7wy33no3", "ra50"), ("sw9xyz67890", "ab12")])
+
+    async def test_forwarded_photo_with_115_caption_parses_link_directly_outside_begin(self) -> None:
+        cloud_calls: list[tuple[int, str]] = []
+        sent_texts: list[str] = []
+
+        class FakeUI:
+            async def handle_pending_text(self, text: str, *, chat_id: int = 0):
+                del text, chat_id
+                return None
+
+            async def handle_cloud_links(self, chat_id: int, text: str) -> bool:
+                cloud_calls.append((chat_id, text))
+                return True
+
+        class FakeClient:
+            async def send_message(self, chat_id, text, *, buttons=None, link_preview=False):
+                del chat_id, buttons, link_preview
+                sent_texts.append(text)
+
+        settings = SimpleNamespace(worker_concurrency=1, allowed_users=(42,), url_enabled=False)
+        runtime = TelethonIntakeRuntime(FakeClient(), settings, SimpleNamespace(), SimpleNamespace())
+        runtime.attach_ui(FakeUI())
+        # Force _from_message to look like a photo post
+        runtime._from_message = lambda _msg, _chat: SimpleNamespace(kind="photo")  # type: ignore[method-assign]
+        event = SimpleNamespace(
+            sender_id=42,
+            chat_id=42,
+            raw_text="🎬 沙丘2\nhttps://115cdn.com/s/swh7wy33no3 访问码：ra50复制这段内容",
+            message=SimpleNamespace(media=object(), entities=None, reply_markup=None),
+        )
+        await runtime._on_message(event)
+        self.assertEqual(len(cloud_calls), 1)
+        self.assertEqual(sent_texts, [])
 
 
 if __name__ == "__main__":

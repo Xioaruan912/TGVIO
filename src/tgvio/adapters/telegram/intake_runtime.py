@@ -196,6 +196,7 @@ class TelethonIntakeRuntime(IntakeMediaMixin, IntakeManualMixin):
         chat_id = int(event.chat_id)
         sender_id = int(event.sender_id)
         raw_text = (event.raw_text or "").strip()
+        cloud_text = self._extract_cloud_text(event.message, raw_text)
         if raw_text in {BTN_BEGIN, BTN_END, BTN_PICK, BTN_JOBS, BTN_HOME}:
             if raw_text == BTN_BEGIN:
                 await self._begin_collection(chat_id, sender_id)
@@ -231,8 +232,8 @@ class TelethonIntakeRuntime(IntakeMediaMixin, IntakeManualMixin):
             elif cmd == "/115":
                 if self._ui is None:
                     await self._safe_send(chat_id, "PPEEopenlist 115 助手尚未就绪。")
-                elif has_ppee_cloud_links(raw_text):
-                    await self._ui.handle_cloud_links(chat_id, raw_text)
+                elif has_ppee_cloud_links(cloud_text):
+                    await self._ui.handle_cloud_links(chat_id, cloud_text)
                 else:
                     await self._ui.send_openlist_hub(chat_id)
             elif cmd == "/find":
@@ -277,6 +278,10 @@ class TelethonIntakeRuntime(IntakeMediaMixin, IntakeManualMixin):
 
         key = (chat_id, sender_id)
         collection = self._manual_collections.get(key)
+        # Forwarded Telegram 115/magnet posts often include a cover photo; parse cloud links directly outside /begin
+        if collection is None and self._ui is not None and cloud_text and has_ppee_cloud_links(cloud_text):
+            if await self._ui.handle_cloud_links(chat_id, cloud_text):
+                return
         incoming = self._from_message(event.message, chat_id)
         if incoming is not None:
             if collection is None:
@@ -311,8 +316,8 @@ class TelethonIntakeRuntime(IntakeMediaMixin, IntakeManualMixin):
             else:
                 await self._accept_and_schedule(chat_id, sender_id, media, status_message=probing_msg)
             return
-        if self._ui is not None and raw_text and has_ppee_cloud_links(raw_text):
-            if await self._ui.handle_cloud_links(chat_id, raw_text):
+        if self._ui is not None and cloud_text and has_ppee_cloud_links(cloud_text):
+            if await self._ui.handle_cloud_links(chat_id, cloud_text):
                 return
         if self._ui is not None and raw_text and (
             is_douyin_text(raw_text) or (collection is None and is_direct_media_text(raw_text))
@@ -356,9 +361,43 @@ class TelethonIntakeRuntime(IntakeMediaMixin, IntakeManualMixin):
             return
         collection = self._manual_collections.get((chat_id, sender_id))
         if collection is None:
+            if self._ui is not None:
+                album_cloud = "\n".join(
+                    part
+                    for part in (
+                        self._extract_cloud_text(m, (getattr(m, "raw_text", None) or getattr(m, "message", None) or "").strip())
+                        for m in event.messages
+                    )
+                    if part
+                )
+                if album_cloud and has_ppee_cloud_links(album_cloud):
+                    if await self._ui.handle_cloud_links(chat_id, album_cloud):
+                        return
             await self._notify_unbegun(chat_id, sender_id)
             return
         await self._collect_manual(collection, media)
+
+    @staticmethod
+    def _extract_cloud_text(message, raw_text: str) -> str:
+        """Merge visible message text with hidden Telegram hyperlink entities & URL buttons."""
+
+        parts: list[str] = []
+        if raw_text:
+            parts.append(raw_text)
+        extra_urls: list[str] = []
+        for entity in getattr(message, "entities", None) or ():
+            url = getattr(entity, "url", None)
+            if isinstance(url, str) and url.strip():
+                extra_urls.append(url.strip())
+        markup = getattr(message, "reply_markup", None)
+        for row in getattr(markup, "rows", None) or ():
+            for btn in getattr(row, "buttons", None) or ():
+                url = getattr(btn, "url", None)
+                if isinstance(url, str) and url.strip():
+                    extra_urls.append(url.strip())
+        if extra_urls:
+            parts.extend(dict.fromkeys(extra_urls))
+        return "\n".join(parts)
 
     def _console_text(self, lead: str) -> str:
         return lead
