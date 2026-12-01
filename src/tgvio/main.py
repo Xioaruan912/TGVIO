@@ -8,7 +8,9 @@ from pathlib import Path
 import shutil
 import signal
 
+from tgvio.adapters.douyin_resolver import DouyinMediaDownloader, DouyinResolver
 from tgvio.adapters.telegram.bot_ui import BotUIRouter
+from tgvio.adapters.telegram.bot_ui_douyin import BotDouyinUI
 from tgvio.adapters.telegram.discussion_resolver import BotApiDiscussionResolver
 from tgvio.adapters.telegram.intake_runtime import TelethonIntakeRuntime
 from tgvio.adapters.telegram.media_downloader import TelethonMediaDownloader
@@ -228,11 +230,15 @@ async def run(*, check_only: bool = False) -> None:
             if source_coordinator is not None:
                 await source_coordinator.stop()
 
+        douyin_resolver = DouyinResolver(
+            cookies_file=settings.ytdlp_cookies_file or None,
+        )
         download_routes: dict[str, object] = {
             "url": UrlMediaDownloader(
                 private_network_policy=settings.url_private_network_policy,
                 cookies_file=settings.ytdlp_cookies_file or None,
-            )
+            ),
+            "douyin": DouyinMediaDownloader(douyin_resolver),
         }
         if source_coordinator is not None:
             download_routes["user_source"] = UserSourceDownloader(
@@ -414,11 +420,19 @@ async def run(*, check_only: bool = False) -> None:
             archive=archive_runtime,
             cache=cache_runtime,
         )
+        bot_douyin = BotDouyinUI(
+            gateway.client,
+            douyin_resolver,
+            temp_root=settings.download_dir,
+            archive_enabled=settings.archive_enabled,
+            on_enqueue=intake_runtime.accept_douyin_media,
+        )
         bot_ui = BotUIRouter(
             gateway.client,
             bot_control,
             allowed_users=settings.allowed_users,
             source=source_coordinator,
+            douyin=bot_douyin,
             draft_summary=intake_runtime.draft_summary,
             on_collection_action=intake_runtime.handle_collection_ui_action,
         )

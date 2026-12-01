@@ -13,6 +13,7 @@ from typing import Any, Awaitable, Callable
 from telethon import Button, events
 from telethon.errors import MessageNotModifiedError
 
+from tgvio.adapters.telegram.bot_ui_douyin import BotDouyinUI
 from tgvio.adapters.telegram.bot_ui_pick import BotPickUI, fmt_bytes, fmt_duration
 from tgvio.adapters.telegram.source_runtime import SourceCoordinator
 from tgvio.application.bot_control import BotControlError, BotControlService
@@ -75,6 +76,7 @@ class BotUIRouter:
         *,
         allowed_users: tuple[int, ...],
         source: SourceCoordinator | None = None,
+        douyin: BotDouyinUI | None = None,
         draft_summary: Callable[[int, int], tuple[bool, int, int]] | None = None,
         on_collection_action: Callable[[int, int, str], Awaitable[str]] | None = None,
     ) -> None:
@@ -82,10 +84,28 @@ class BotUIRouter:
         self._control = control
         self._allowed = {int(uid) for uid in allowed_users}
         self._source = source
+        self._douyin = douyin
         self._draft_summary = draft_summary
         self._on_collection_action = on_collection_action
         self._pick = BotPickUI(source, archive_enabled=control.archive_enabled)
         self._log = logging.getLogger("tgvio.telegram.ui")
+
+    @property
+    def douyin(self) -> BotDouyinUI | None:
+        return self._douyin
+
+    async def send_douyin_guide(self, chat_id: int) -> None:
+        if self._douyin is None:
+            await self._client.send_message(chat_id, "抖音解析模块未启用。", link_preview=False)
+            return
+        text, buttons = self._douyin.render_guide()
+        await self._client.send_message(chat_id, text, buttons=buttons, link_preview=False)
+
+    async def analyze_douyin(self, chat_id: int, text: str) -> None:
+        if self._douyin is None:
+            await self._client.send_message(chat_id, "抖音解析模块未启用。", link_preview=False)
+            return
+        await self._douyin.analyze_and_reply(chat_id, text)
 
     def register(self) -> None:
         self._client.add_event_handler(self._on_callback, events.CallbackQuery())
@@ -170,7 +190,10 @@ class BotUIRouter:
                 Button.inline("☁️ 网盘与缓存", b"ui:st"),
                 Button.inline("⚙️ 风格与设置", b"ui:cf"),
             ],
-            [Button.inline("↻ 刷新状态", b"ui:home")],
+            [
+                Button.inline("🎵 抖音去水印", b"ui:dy:help"),
+                Button.inline("↻ 刷新状态", b"ui:home"),
+            ],
         ]
         return ("\n".join(lines), buttons)
 
@@ -384,9 +407,16 @@ class BotUIRouter:
         sender_id = int(event.sender_id)
         toast = ""
         view: tuple[str, list[list[Any]]] | None = None
+        already_answered = False
         try:
             if section == "home":
                 view = await self.render_home(chat_id, sender_id)
+            elif section == "dy":
+                if self._douyin is None:
+                    toast = "抖音解析未启用"
+                else:
+                    already_answered = len(parts) > 2 and parts[2] == "dl"
+                    toast, view = await self._douyin.handle_action(chat_id, sender_id, parts[2:], event)
             elif section == "pk":
                 toast, view = await self._pick.handle_pick_action(sender_id, parts[2:])
             elif section == "src":
@@ -463,7 +493,8 @@ class BotUIRouter:
             await event.answer("操作失败，请稍后重试", alert=True)
             return
 
-        await event.answer(toast[:180] if toast else "")
+        if not already_answered:
+            await event.answer(toast[:180] if toast else "")
         if view is not None:
             text, buttons = view
             try:

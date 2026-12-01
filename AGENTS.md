@@ -78,3 +78,4 @@
 
 - `2026-11-23`：确立 `/begin` 持久化草稿、WebDAV/下载高可靠重试、传完即清缓存与低技术密度动效 `README.md`（基线 `R2-85`）。
 - `2026-12-01`：按用户决策转型为独立纯 Telegram Bot（移除 Web 控制台、Node 构建与旧播放器文档），保留「发布到频道 + WebDAV」双输出，新增清爽直读 `clean` 网盘布局、深度优化禁转频道视频识别与多链接/话题链接解析，并按苹果工作流上线全套 Bot 交互按钮系统。
+- `2026-12-01`：修复主控台异常数与 `page_failures()` 口径对齐并补「历史」页、强化频道+网盘双确认后秒清缓存（含 `archive_only` 与 `publish/` 临时分段目录），并新增抖音无水印分析/直接回传用户下载与入队网盘能力（`domain/douyin.py`、`adapters/douyin_resolver.py`、`bot_ui_douyin.py`）。
