@@ -80,6 +80,7 @@ class TelethonIntakeRuntime(IntakeMediaMixin):
         self._source_reader = None
         self._source_owner_id: int | None = None
         self._ui = None
+        self._live_tracker = None
         self._log = logging.getLogger("tgvio.telegram.intake")
         self._tasks: set[asyncio.Task] = set()
         self._pending_batches: dict[tuple[int, int], _PendingBatch] = {}
@@ -135,6 +136,12 @@ class TelethonIntakeRuntime(IntakeMediaMixin):
 
     def attach_ui(self, ui) -> None:
         self._ui = ui
+        tracker = getattr(ui, "live_tracker", None)
+        if tracker is not None:
+            self._live_tracker = tracker
+
+    def attach_live_tracker(self, tracker) -> None:
+        self._live_tracker = tracker
 
     def draft_summary(self, chat_id: int, sender_id: int) -> tuple[bool, int, int]:
         collection = self._manual_collections.get((int(chat_id), int(sender_id)))
@@ -302,17 +309,31 @@ class TelethonIntakeRuntime(IntakeMediaMixin):
             await self._collect_manual(collection, [incoming])
             return
         if self._source_reader is not None and raw_text and is_telegram_link(raw_text):
+            probing_msg = (
+                await self._safe_send(chat_id, "🔍 正在读取频道链接中的媒体信息…")
+                if self._live_tracker is not None and collection is None
+                else None
+            )
             media = await self._source_reader.resolve_link(raw_text)
             if not media:
-                await self._safe_send(
-                    chat_id,
-                    "⚠️ 读不到这个 Telegram 链接：请确认个人号已加入该频道、链接指向媒体消息，或先点「🔒 禁转挑选」浏览。",
-                )
+                err_text = "⚠️ 读不到这个 Telegram 链接：请确认个人号已加入该频道、链接指向媒体消息，或先点「🔒 禁转挑选」浏览。"
+                if probing_msg is not None and hasattr(self._client, "edit_message"):
+                    try:
+                        await self._client.edit_message(
+                            chat_id,
+                            getattr(probing_msg, "id", probing_msg),
+                            err_text,
+                            link_preview=False,
+                        )
+                        return
+                    except Exception:  # noqa: BLE001
+                        pass
+                await self._safe_send(chat_id, err_text)
                 return
             if collection is not None:
                 await self._collect_manual(collection, media)
             else:
-                await self._accept_and_schedule(chat_id, sender_id, media)
+                await self._accept_and_schedule(chat_id, sender_id, media, status_message=probing_msg)
             return
         if self._ui is not None and raw_text and is_douyin_text(raw_text):
             await self._ui.analyze_douyin(chat_id, raw_text)
@@ -773,6 +794,7 @@ class TelethonIntakeRuntime(IntakeMediaMixin):
         *,
         policy_extra: dict | None = None,
         spoiler_mode: SpoilerMode | None = None,
+        status_message=None,
     ) -> tuple[int, int]:
         """Accept one batch and schedule it; returns ``(accepted_items, skipped_items)``.
 
@@ -800,18 +822,45 @@ class TelethonIntakeRuntime(IntakeMediaMixin):
         if not accepted.created:
             log_event(self._log, logging.INFO, "intake.update.duplicate_suppressed",
                       job_id=accepted.job.id, item_count=len(batch))
+            dup_text = "这些内容之前已经收到过，不会重复下载。"
+            if status_message is not None and chat_id is not None and hasattr(self._client, "edit_message"):
+                try:
+                    await self._client.edit_message(
+                        chat_id,
+                        getattr(status_message, "id", status_message),
+                        dup_text,
+                        link_preview=False,
+                    )
+                    return (0, len(batch))
+                except Exception:  # noqa: BLE001
+                    pass
             if chat_id is not None:
-                await self._safe_send(chat_id, "这些内容之前已经收到过，不会重复下载。")
+                await self._safe_send(chat_id, dup_text)
             return (0, len(batch))
         job = accepted.job
         number = await self._display_number(job.id)
         log_event(self._log, logging.INFO, "intake.job.accepted", job_id=job.id, job_no=number,
                   item_count=len(job.items), archive_only=bool(policy.get("archive_only")),
                   input_kinds=",".join(sorted({item.kind.value for item in job.items})))
-        if chat_id is not None:
+        self.schedule(job)
+        if self._live_tracker is not None:
+            target_chat = int(chat_id) if chat_id is not None else int(owner_id)
+            try:
+                await self._live_tracker.track_jobs(
+                    target_chat,
+                    [job.id],
+                    existing_message=status_message,
+                )
+            except Exception as exc:  # noqa: BLE001
+                log_event(
+                    self._log,
+                    logging.WARNING,
+                    "telegram.live_progress.track_failed",
+                    exception_type=type(exc).__name__,
+                )
+        elif chat_id is not None:
             label = f"任务 #{number}" if number is not None else "任务"
             await self._safe_send(chat_id, self._console_text(f"✅ 已收到 · {label} · {len(job.items)} 个媒体，开始下载。"))
-        self.schedule(job)
         return (len(job.items), max(0, len(batch) - len(job.items)))
 
     async def _display_number(self, job_id: str) -> int | None:

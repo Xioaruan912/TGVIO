@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
 
@@ -11,6 +12,7 @@ from tgvio.application.ports import (
     PublishTransportPartialError,
     PublishTransportUncertainError,
 )
+from tgvio.application.transfer_progress import transfer_progress_scope
 from tgvio.domain.job import Job, JobState
 from tgvio.domain.publish import PublishEffect, PublishPlan, PublishReceipt, PublishStepState
 from tgvio.domain.progress import JobProgress
@@ -150,7 +152,7 @@ class PublishExecutionEngine:
                     item_count=len(step.item_indexes),
                 )
                 try:
-                    receipts = await self._transport.execute_step(job, step, prior_effects)
+                    receipts = await self._execute_step_with_progress(job, step, prior_effects)
                 except PublishTransportPartialError as exc:
                     partial_effects = self._effects_from_receipts(
                         plan.id,
@@ -302,6 +304,53 @@ class PublishExecutionEngine:
             duration_ms=int((time.monotonic() - started_at) * 1000),
         )
         return completed
+
+    async def _execute_step_with_progress(
+        self,
+        job: Job,
+        step,
+        prior_effects: tuple[PublishEffect, ...],
+    ) -> list[PublishReceipt]:
+        loop = asyncio.get_running_loop()
+        pending_updates: set[asyncio.Task] = set()
+        last = {"pct": -1, "time": 0.0, "current": -1}
+        item_index = step.item_indexes[0] if step.item_indexes else None
+        item_total = len(job.items)
+
+        def on_upload_progress(current: int, total: int | None) -> None:
+            cur = max(0, int(current or 0))
+            tot = max(0, int(total or 0))
+            now = loop.time()
+            pct = int(cur * 100 / tot) if tot > 0 else -1
+            is_final = tot > 0 and cur >= tot
+            if not is_final:
+                if pct >= 0 and last["pct"] >= 0 and pct < last["pct"] + 5 and now - last["time"] < 0.5:
+                    return
+                if pct < 0 and cur == last["current"]:
+                    return
+            last.update({"pct": pct, "time": now, "current": cur})
+            task = asyncio.create_task(
+                self._repository.set_job_progress(
+                    JobProgress(
+                        job_id=job.id,
+                        phase="publishing",
+                        current=cur,
+                        total=tot,
+                        item_index=item_index,
+                        item_total=item_total,
+                        detail_code="uploading",
+                    )
+                )
+            )
+            pending_updates.add(task)
+            task.add_done_callback(pending_updates.discard)
+
+        try:
+            with transfer_progress_scope(on_upload_progress):
+                return await self._transport.execute_step(job, step, prior_effects)
+        finally:
+            if pending_updates:
+                await asyncio.gather(*tuple(pending_updates), return_exceptions=True)
 
     async def _safe_checkpoint(self, job: Job, detail: str) -> None:
         if self._control is not None:

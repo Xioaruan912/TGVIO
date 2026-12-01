@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from tgvio.adapters.webdav_archive_support import *  # noqa: F401,F403
 from tgvio.adapters.webdav_client import WebDavClientMixin
+from tgvio.application.ports import TransferProgressCallback
+from tgvio.application.transfer_progress import get_transfer_progress_callback
 
 
 class WebDavArchiveTransport(WebDavClientMixin):
@@ -60,11 +62,24 @@ class WebDavArchiveTransport(WebDavClientMixin):
         remote_path: str,
         expected_size: int,
     ) -> ArchiveStoreReceipt:
+        progress_cb = get_transfer_progress_callback()
+        thread_progress: TransferProgressCallback | None = None
+        if progress_cb is not None:
+            loop = asyncio.get_running_loop()
+
+            def _report(sent: int, total: int | None) -> None:
+                try:
+                    loop.call_soon_threadsafe(progress_cb, sent, total)
+                except RuntimeError:
+                    pass
+
+            thread_progress = _report
         return await asyncio.to_thread(
             self._put_file_sync,
             Path(local_path),
             remote_path,
             int(expected_size),
+            thread_progress,
         )
 
     async def put_bytes(
@@ -250,6 +265,7 @@ class WebDavArchiveTransport(WebDavClientMixin):
         local: Path,
         remote_path: str,
         expected_size: int,
+        progress_callback: TransferProgressCallback | None = None,
     ) -> ArchiveStoreReceipt:
         if not local.is_file():
             raise FileNotFoundError(local)
@@ -262,7 +278,7 @@ class WebDavArchiveTransport(WebDavClientMixin):
         attempts = max(1, int(self._request_attempts))
         for attempt in range(attempts):
             try:
-                status = self._stream_put_sync(local, absolute, actual_size)
+                status = self._stream_put_sync(local, absolute, actual_size, progress_callback=progress_callback)
             except Exception as exc:
                 verified = self._wait_for_expected_size_sync(remote_path, actual_size)
                 if verified.exists and verified.size_bytes == actual_size:

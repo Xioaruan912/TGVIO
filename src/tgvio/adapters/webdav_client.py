@@ -39,7 +39,14 @@ class WebDavClientMixin:
             raise WebDavArchiveError("WebDAV file DELETE verification was unavailable") from last_error
         return False
 
-    def _stream_put_sync(self, local: Path, absolute_path: str, size: int) -> int:
+    def _stream_put_sync(
+        self,
+        local: Path,
+        absolute_path: str,
+        size: int,
+        *,
+        progress_callback=None,
+    ) -> int:
         conn = self._connect()
         try:
             conn.putrequest("PUT", self._quote_path(absolute_path), skip_accept_encoding=True)
@@ -47,9 +54,22 @@ class WebDavClientMixin:
             conn.putheader("Content-Length", str(size))
             conn.putheader("Content-Type", "application/octet-stream")
             conn.endheaders()
+            sent = 0
+            last_emit_at = 0.0
+            last_emit_pct = -1
+            if progress_callback is not None:
+                progress_callback(0, size)
             with local.open("rb") as handle:
                 while chunk := handle.read(self._chunk_bytes):
                     conn.send(chunk)
+                    sent += len(chunk)
+                    if progress_callback is not None:
+                        now = time.monotonic()
+                        pct = int(sent * 100 / size) if size > 0 else -1
+                        if sent >= size or now - last_emit_at >= 0.25 or (pct >= 0 and pct >= last_emit_pct + 5):
+                            last_emit_at = now
+                            last_emit_pct = pct
+                            progress_callback(min(sent, size), size)
             if conn.sock is not None:
                 conn.sock.settimeout(self._response_timeout)
             response = conn.getresponse()

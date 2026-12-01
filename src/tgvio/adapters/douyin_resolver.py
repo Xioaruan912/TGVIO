@@ -227,15 +227,22 @@ class DouyinResolver:
         target_dir: Path,
         *,
         max_images: int = 20,
+        progress_callback: TransferProgressCallback | None = None,
     ) -> list[Path]:
         if not analysis.image_urls:
             raise DouyinResolveError("该作品不包含可下载的图片")
         target_dir.mkdir(parents=True, exist_ok=True)
+        urls = analysis.image_urls[:max_images]
+        total_images = len(urls)
         saved: list[Path] = []
-        for idx, img_url in enumerate(analysis.image_urls[:max_images], start=1):
+        if progress_callback is not None:
+            progress_callback(0, total_images)
+        for idx, img_url in enumerate(urls, start=1):
             dest = target_dir / f"douyin_{analysis.aweme_id}_{idx:02d}.jpg"
             await self._stream_to_file(img_url, dest, max_bytes=30 * 1024 * 1024)
             saved.append(dest)
+            if progress_callback is not None:
+                progress_callback(idx, total_images)
         return saved
 
     async def _stream_to_file(

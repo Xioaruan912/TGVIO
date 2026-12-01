@@ -4,6 +4,8 @@ from tgvio.adapters.telegram.publish_transport_support import *  # noqa: F401,F4
 from tgvio.adapters.telegram.publish_albums import PublishAlbumMixin
 from tgvio.adapters.telegram.publish_references import PublishReferenceMixin
 from tgvio.adapters.telegram.publish_large_files import PublishLargeFileMixin
+from tgvio.adapters.telegram.uploads import _accepts_progress_callback
+from tgvio.application.transfer_progress import get_transfer_progress_callback
 
 
 class TelethonPublishTransport(PublishAlbumMixin, PublishReferenceMixin, PublishLargeFileMixin):
@@ -306,18 +308,28 @@ class TelethonPublishTransport(PublishAlbumMixin, PublishReferenceMixin, Publish
         *,
         job_id: str | None,
         item_index: int | None,
+        report_progress: bool = True,
     ):
+        progress_cb = get_transfer_progress_callback() if report_progress else None
         if self._uploader is None:
+            if progress_cb is not None and _accepts_progress_callback(self._client.upload_file):
+                return await self._client.upload_file(str(source), progress_callback=progress_cb)
             return await self._client.upload_file(str(source))
         return await self._uploader.upload(
             source,
             job_id=job_id,
             item_index=item_index,
+            progress_callback=progress_cb,
         )
 
     async def _send_visible_file(self, target, file, **kwargs):
+        send_kwargs = dict(kwargs)
+        if isinstance(file, str) and "progress_callback" not in send_kwargs:
+            progress_cb = get_transfer_progress_callback()
+            if progress_cb is not None and _accepts_progress_callback(self._client.send_file):
+                send_kwargs["progress_callback"] = progress_cb
         try:
-            sent = await self._client.send_file(target, file, **kwargs)
+            sent = await self._client.send_file(target, file, **send_kwargs)
         except PublishTransportUncertainError:
             raise
         except Exception as exc:

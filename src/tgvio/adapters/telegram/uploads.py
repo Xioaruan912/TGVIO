@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import inspect
 import logging
 from pathlib import Path
 import time
@@ -10,7 +11,19 @@ from typing import Protocol
 from telethon import custom, helpers
 from telethon.tl import functions, types
 
+from tgvio.application.ports import TransferProgressCallback
 from tgvio.observability import log_event
+
+
+def _accepts_progress_callback(fn) -> bool:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    for param in sig.parameters.values():
+        if param.kind == inspect.Parameter.VAR_KEYWORD or param.name == "progress_callback":
+            return True
+    return False
 
 
 class TelegramUploadClient(Protocol):
@@ -69,12 +82,13 @@ class BoundedTelegramUploader:
         *,
         job_id: str | None = None,
         item_index: int | None = None,
+        progress_callback: TransferProgressCallback | None = None,
     ):
         source = Path(source)
         file_size = source.stat().st_size
         part_count = max(1, (file_size + self._part_size - 1) // self._part_size)
         if file_size <= 0 or self._per_file_workers <= 1 or part_count <= 1:
-            return await self._client.upload_file(str(source))
+            return await self._upload_sequential(source, file_size=file_size, progress_callback=progress_callback)
 
         started_at = time.monotonic()
         workers = min(self._per_file_workers, part_count)
@@ -96,6 +110,7 @@ class BoundedTelegramUploader:
                 file_size=file_size,
                 part_count=part_count,
                 workers=workers,
+                progress_callback=progress_callback,
             )
         except asyncio.CancelledError:
             raise
@@ -110,7 +125,7 @@ class BoundedTelegramUploader:
                 file_size_bytes=file_size,
                 exception_type=type(exc).__name__,
             )
-            return await self._client.upload_file(str(source))
+            return await self._upload_sequential(source, file_size=file_size, progress_callback=progress_callback)
 
         duration = max(0.000001, time.monotonic() - started_at)
         log_event(
@@ -128,6 +143,23 @@ class BoundedTelegramUploader:
         )
         return uploaded
 
+    async def _upload_sequential(
+        self,
+        source: Path,
+        *,
+        file_size: int,
+        progress_callback: TransferProgressCallback | None,
+    ):
+        if progress_callback is not None:
+            progress_callback(0, file_size)
+        if progress_callback is not None and _accepts_progress_callback(self._client.upload_file):
+            uploaded = await self._client.upload_file(str(source), progress_callback=progress_callback)
+        else:
+            uploaded = await self._client.upload_file(str(source))
+        if progress_callback is not None:
+            progress_callback(file_size, file_size)
+        return uploaded
+
     async def _upload_concurrent(
         self,
         source: Path,
@@ -135,6 +167,7 @@ class BoundedTelegramUploader:
         file_size: int,
         part_count: int,
         workers: int,
+        progress_callback: TransferProgressCallback | None = None,
     ):
         file_id = helpers.generate_random_long()
         file_name = source.name
@@ -143,7 +176,12 @@ class BoundedTelegramUploader:
         if not is_big:
             hash_md5 = await asyncio.to_thread(self._md5_file, source)
 
+        uploaded_bytes = 0
+        if progress_callback is not None:
+            progress_callback(0, file_size)
+
         async def send_part(part_index: int) -> None:
+            nonlocal uploaded_bytes
             offset = part_index * self._part_size
             expected = min(self._part_size, max(0, file_size - offset))
             async with self._global_semaphore:
@@ -174,6 +212,9 @@ class BoundedTelegramUploader:
                 result = await self._client(request)
                 if not result:
                     raise RuntimeError(f"Telegram rejected upload part {part_index}")
+                uploaded_bytes += expected
+                if progress_callback is not None:
+                    progress_callback(min(uploaded_bytes, file_size), file_size)
 
         async def worker(worker_index: int) -> None:
             for part_index in range(worker_index, part_count, workers):

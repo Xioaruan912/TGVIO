@@ -3,6 +3,12 @@ from __future__ import annotations
 from tgvio.application.archive_executor_support import *  # noqa: F401,F403
 from tgvio.application.archive_commit import ArchiveCommitMixin, is_clean_archive_layout
 from tgvio.application.archive_probe import ArchiveProbeMixin
+from tgvio.application.transfer_progress import (
+    clear_live_archive_progress,
+    set_live_archive_progress,
+    transfer_progress_scope,
+)
+from tgvio.domain.progress import JobProgress
 
 
 class ArchiveExecutor(ArchiveCommitMixin, ArchiveProbeMixin):
@@ -91,6 +97,7 @@ class ArchiveExecutor(ArchiveCommitMixin, ArchiveProbeMixin):
                     detail={"commit_mode": capabilities.commit_mode},
                     committed=True,
                 )
+                clear_live_archive_progress(current.job_id)
                 log_event(
                     self._log,
                     logging.INFO,
@@ -117,6 +124,17 @@ class ArchiveExecutor(ArchiveCommitMixin, ArchiveProbeMixin):
                 event_type="archive_verification_started",
                 detail={"commit_mode": capabilities.commit_mode},
             )
+            set_live_archive_progress(
+                current.job_id,
+                JobProgress(
+                    job_id=current.job_id,
+                    phase="archiving",
+                    current=len(current.objects),
+                    total=len(current.objects),
+                    item_total=len(current.objects),
+                    detail_code="verifying",
+                ),
+            )
             if not is_clean_archive_layout(current):
                 await self._write_manifest(current, work_root, capabilities)
             if capabilities.supports_move and work_root == current.staging_path:
@@ -131,6 +149,7 @@ class ArchiveExecutor(ArchiveCommitMixin, ArchiveProbeMixin):
                 detail={"commit_mode": capabilities.commit_mode},
                 committed=True,
             )
+            clear_live_archive_progress(current.job_id)
             log_event(
                 self._log,
                 logging.INFO,
@@ -142,6 +161,7 @@ class ArchiveExecutor(ArchiveCommitMixin, ArchiveProbeMixin):
             )
             return committed
         except Exception as exc:
+            clear_live_archive_progress(current.job_id)
             refreshed = await self._repository.get_archive_package(current.id)
             if refreshed is not None and refreshed.state not in {
                 ArchivePackageState.COMMITTED,
@@ -317,13 +337,44 @@ class ArchiveExecutor(ArchiveCommitMixin, ArchiveProbeMixin):
                 detail={"object_index": obj.object_index},
             )
         store_started = time.monotonic()
+        obj_total = len(package.objects)
+        set_live_archive_progress(
+            package.job_id,
+            JobProgress(
+                job_id=package.job_id,
+                phase="archiving",
+                current=0,
+                total=obj.size_bytes,
+                item_index=obj.object_index,
+                item_total=obj_total,
+                detail_code="uploading",
+            ),
+        )
+
+        def on_archive_progress(current_bytes: int, total_bytes: int | None) -> None:
+            tot = max(0, int(total_bytes if total_bytes is not None else obj.size_bytes))
+            cur = max(0, int(current_bytes or 0))
+            set_live_archive_progress(
+                package.job_id,
+                JobProgress(
+                    job_id=package.job_id,
+                    phase="archiving",
+                    current=cur,
+                    total=tot,
+                    item_index=obj.object_index,
+                    item_total=obj_total,
+                    detail_code="uploading",
+                ),
+            )
+
         try:
             await self._verify_local_object(local, obj)
-            receipt = await self._transport.put_file(
-                local,
-                remote_path,
-                obj.size_bytes,
-            )
+            with transfer_progress_scope(on_archive_progress):
+                receipt = await self._transport.put_file(
+                    local,
+                    remote_path,
+                    obj.size_bytes,
+                )
         except Exception as exc:
             detail_msg = str(exc).strip()[:180] or "archive object transfer failed"
             await self._repository.update_archive_object_state(

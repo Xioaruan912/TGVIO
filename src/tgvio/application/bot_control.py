@@ -32,6 +32,7 @@ from tgvio.application.publish_styles import (
     style_policy,
 )
 from tgvio.application.result_card import ResultCardService
+from tgvio.application.transfer_progress import get_live_archive_progress
 from tgvio.application.user_messages import describe_archive_failure, describe_job_failure
 from tgvio.domain.archive import ArchivePackage, ArchivePackageState
 from tgvio.domain.intake import SpoilerMode
@@ -258,12 +259,20 @@ class BotControlService:
         counts = await self._repository.count_by_state(owner_id=self._owner_id)
         archive_counts = await self._repository.count_archive_packages_by_state(owner_id=self._owner_id)
         failures = await self._repository.page_failures(owner_id=self._owner_id, page=0, page_size=1)
+        running_page = await self._repository.page_jobs(
+            owner_id=self._owner_id, filter=JobListFilter.RUNNING, page=0, page_size=2
+        )
+        active_jobs = [
+            await self._job_summary(entry.job, entry.label_number, entry.held)
+            for entry in running_page.entries
+        ]
         cache = await self._cache.stats() if self._cache is not None else None
         free = _disk_free(self._baseline.download_dir)
         return {
             "queue_paused": bool(queue.paused),
             "jobs": {state.value: int(counts.get(state, 0)) for state in JobState},
             "actionable_failures": int(failures.total),
+            "active_jobs": active_jobs,
             "archive": {
                 "enabled": self._baseline.archive_enabled,
                 "root": self._baseline.archive_root,
@@ -405,6 +414,7 @@ class BotControlService:
                 "total": progress.total,
                 "item_index": progress.item_index,
                 "item_total": progress.item_total,
+                "detail_code": progress.detail_code,
             },
             "archive": _archive_summary(job, package),
         }
@@ -426,6 +436,11 @@ def _archive_summary(job: Job, package: ArchivePackage | None) -> dict[str, Any]
         return None
     issue = describe_archive_failure(package.error_code) if package.state == ArchivePackageState.FAILED else None
     stored = sum(1 for obj in package.objects if obj.state.value == "stored")
+    live = (
+        get_live_archive_progress(job.id)
+        if package.state in {ArchivePackageState.STAGING, ArchivePackageState.UPLOADING, ArchivePackageState.VERIFYING}
+        else None
+    )
     return {
         "state": package.state.value,
         "state_label": ARCHIVE_LABELS.get(package.state, package.state.value),
@@ -434,6 +449,14 @@ def _archive_summary(job: Job, package: ArchivePackage | None) -> dict[str, Any]
         "objects": len(package.objects),
         "retryable": package.state == ArchivePackageState.FAILED and not archive_failure_waits_for_recovery(job, package),
         "error": None if issue is None else {"title": issue.title, "explanation": issue.explanation},
+        "progress": None if live is None else {
+            "phase": live.phase,
+            "current": live.current,
+            "total": live.total,
+            "item_index": live.item_index,
+            "item_total": live.item_total,
+            "detail_code": live.detail_code,
+        },
     }
 
 

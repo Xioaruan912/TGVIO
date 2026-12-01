@@ -121,6 +121,7 @@ class PublishReferenceMixin:
                 thumbnail,
                 job_id=job_id,
                 item_index=item_index,
+                report_progress=False,
             )
             if thumbnail is not None
             else None

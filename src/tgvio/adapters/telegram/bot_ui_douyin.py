@@ -21,7 +21,10 @@ from telethon.tl import types
 
 from tgvio.adapters.douyin_resolver import DouyinResolveError, DouyinResolver
 from tgvio.adapters.telegram.bot_ui_pick import fmt_bytes, fmt_duration
+from tgvio.adapters.telegram.live_progress import SpeedEstimator, ThrottledStatusEditor
+from tgvio.adapters.telegram.uploads import _accepts_progress_callback
 from tgvio.domain.douyin import DouyinAnalysis
+from tgvio.domain.progress import format_progress_bar, format_transfer_line, progress_percent
 
 _CACHE_TTL_SECONDS = 1800.0
 _CACHE_MAX_ENTRIES = 40
@@ -190,21 +193,29 @@ class BotDouyinUI:
                 (body, [[Button.inline("‹ 返回解析卡", f"ui:dy:card:{token}".encode())]]),
             )
         if action == "dl":
-            await event.answer("⬇️ 正在下载无水印原片并回传，请稍候…")
-            wait_text, wait_btns = self.render_card(token, analysis, status_note="⬇️ 正在下载无水印原片并发送到聊天…")
+            await event.answer("⬇️ 开始下载无水印原片…")
+            editor = ThrottledStatusEditor(
+                lambda text, btns: event.edit(text, buttons=btns, link_preview=False),
+                min_interval=1.8,
+            )
+            init_text, init_btns = self.render_card(
+                token,
+                analysis,
+                status_note="⬇️ **正在连接抖音服务器下载无水印原片…**",
+            )
+            await editor.flush(init_text, init_btns)
             try:
-                await event.edit(wait_text, buttons=wait_btns, link_preview=False)
-            except Exception:  # noqa: BLE001
-                pass
-            try:
-                await self._send_watermark_free_to_user(chat_id, token, analysis)
+                await self._send_watermark_free_to_user(chat_id, token, analysis, editor=editor)
             except DouyinResolveError as exc:
+                await editor.wait()
                 err_note = f"⚠️ 下载失败：{exc}"
                 return ("", self.render_card(token, analysis, status_note=err_note))
             except Exception as exc:  # noqa: BLE001
+                await editor.wait()
                 self._log.warning("douyin.send_user.failed type=%s", type(exc).__name__)
                 err_note = f"⚠️ 发送失败（{type(exc).__name__}），请稍后重试"
                 return ("", self.render_card(token, analysis, status_note=err_note))
+            await editor.wait()
             done_note = "✅ 无水印原片已发送给你（服务器临时缓存已清空）"
             return ("", self.render_card(token, analysis, status_note=done_note))
         return ("", None)
@@ -214,14 +225,43 @@ class BotDouyinUI:
         chat_id: int,
         token: str,
         analysis: DouyinAnalysis,
+        *,
+        editor: ThrottledStatusEditor | None = None,
     ) -> None:
         tmp_dir = self._temp_root / f"douyin-send-{token}-{secrets.token_hex(2)}"
         tmp_dir.mkdir(parents=True, exist_ok=True)
+        speed = SpeedEstimator()
+        can_upload_progress = _accepts_progress_callback(self._client.send_file)
+
+        def _push_note(note: str, *, force: bool = False) -> None:
+            if editor is None:
+                return
+            card_text, card_btns = self.render_card(token, analysis, status_note=note)
+            editor.schedule(card_text, card_btns, force=force)
+
         try:
             caption = self._delivery_caption(analysis)
             if analysis.kind == "images" and analysis.image_urls:
-                paths = await self._resolver.download_images(analysis, tmp_dir)
-                for idx in range(0, len(paths), 10):
+                def on_image_dl(done_cnt: int, total_cnt: int | None) -> None:
+                    tot = max(1, int(total_cnt or len(analysis.image_urls)))
+                    pct = progress_percent(done_cnt, tot) or 0
+                    bar = format_progress_bar(pct)
+                    _push_note(
+                        f"⬇️ **下载无水印原图 ({done_cnt}/{tot}) {pct}%**\n`{bar}`",
+                        force=(done_cnt in {0, tot}),
+                    )
+
+                paths = await self._resolver.download_images(
+                    analysis,
+                    tmp_dir,
+                    progress_callback=on_image_dl,
+                )
+                total_chunks = max(1, (len(paths) + 9) // 10)
+                for chunk_no, idx in enumerate(range(0, len(paths), 10), start=1):
+                    _push_note(
+                        f"⬆️ **上传无水印原图回传中 ({chunk_no}/{total_chunks})…**",
+                        force=True,
+                    )
                     chunk = [str(p) for p in paths[idx : idx + 10]]
                     await self._client.send_file(
                         chat_id,
@@ -229,7 +269,32 @@ class BotDouyinUI:
                         caption=caption if idx == 0 else None,
                     )
                 return
-            path = await self._resolver.download_video(analysis, tmp_dir)
+
+            expected_size = analysis.size_bytes
+
+            def on_video_dl(current: int, total: int | None) -> None:
+                tot = total or expected_size
+                spd = speed.update("dy:dl", current)
+                note = format_transfer_line("⬇️", "下载无水印原片", current, tot, speed_bps=spd)
+                _push_note(note, force=(bool(tot) and current >= tot))
+
+            path = await self._resolver.download_video(
+                analysis,
+                tmp_dir,
+                progress_callback=on_video_dl,
+            )
+            file_size = path.stat().st_size if path.is_file() else (expected_size or 0)
+            if editor is not None:
+                up_start = format_transfer_line("⬆️", "上传回传给你", 0, file_size)
+                t_up, b_up = self.render_card(token, analysis, status_note=up_start)
+                await editor.flush(t_up, b_up)
+
+            def on_video_up(current: int, total: int | None) -> None:
+                tot = total or file_size
+                spd = speed.update("dy:up", current)
+                note = format_transfer_line("⬆️", "上传回传给你", current, tot, speed_bps=spd)
+                _push_note(note, force=(bool(tot) and current >= tot))
+
             attributes = []
             if analysis.width and analysis.height:
                 attributes.append(
@@ -240,13 +305,14 @@ class BotDouyinUI:
                         supports_streaming=True,
                     )
                 )
-            await self._client.send_file(
-                chat_id,
-                str(path),
-                caption=caption,
-                supports_streaming=True,
-                attributes=attributes or None,
-            )
+            send_kwargs: dict[str, Any] = {
+                "caption": caption,
+                "supports_streaming": True,
+                "attributes": attributes or None,
+            }
+            if can_upload_progress and editor is not None:
+                send_kwargs["progress_callback"] = on_video_up
+            await self._client.send_file(chat_id, str(path), **send_kwargs)
         finally:
             shutil.rmtree(tmp_dir, ignore_errors=True)
 

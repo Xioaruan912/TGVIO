@@ -15,8 +15,10 @@ from telethon.errors import MessageNotModifiedError
 
 from tgvio.adapters.telegram.bot_ui_douyin import BotDouyinUI
 from tgvio.adapters.telegram.bot_ui_pick import BotPickUI, fmt_bytes, fmt_duration
+from tgvio.adapters.telegram.live_progress import LiveJobTracker, compact_job_status
 from tgvio.adapters.telegram.source_runtime import SourceCoordinator
 from tgvio.application.bot_control import BotControlError, BotControlService
+from tgvio.domain.progress import describe_progress_phase, format_progress_bar, format_transfer_line, progress_percent
 from tgvio.observability import log_event
 
 _ACTIVE_STATES = (
@@ -77,6 +79,7 @@ class BotUIRouter:
         allowed_users: tuple[int, ...],
         source: SourceCoordinator | None = None,
         douyin: BotDouyinUI | None = None,
+        live_tracker: LiveJobTracker | None = None,
         draft_summary: Callable[[int, int], tuple[bool, int, int]] | None = None,
         on_collection_action: Callable[[int, int, str], Awaitable[str]] | None = None,
     ) -> None:
@@ -85,6 +88,7 @@ class BotUIRouter:
         self._allowed = {int(uid) for uid in allowed_users}
         self._source = source
         self._douyin = douyin
+        self._live_tracker = live_tracker
         self._draft_summary = draft_summary
         self._on_collection_action = on_collection_action
         self._pick = BotPickUI(source, archive_enabled=control.archive_enabled)
@@ -93,6 +97,10 @@ class BotUIRouter:
     @property
     def douyin(self) -> BotDouyinUI | None:
         return self._douyin
+
+    @property
+    def live_tracker(self) -> LiveJobTracker | None:
+        return self._live_tracker
 
     async def send_douyin_guide(self, chat_id: int) -> None:
         if self._douyin is None:
@@ -156,6 +164,9 @@ class BotUIRouter:
             "**TGVIO 控制台**",
             f"队列：{queue_label} · 已完成 {succeeded}" + (f" · ⚠️ 异常 {failed}" if failed else ""),
         ]
+        for active_item in (status.get("active_jobs") or [])[:2]:
+            no = active_item.get("number") or "?"
+            lines.append(f"进度：`#{no}` {compact_job_status(active_item)}")
         if arc["enabled"]:
             arc_line = f"网盘：`{arc['root']}` · 已备份 {arc_committed}"
             if arc_failed:
@@ -215,19 +226,12 @@ class BotUIRouter:
         else:
             for item in items:
                 no = item["number"] or "?"
-                arc = item.get("archive")
-                arc_tag = f" · ☁️{arc['state_label']}" if arc else ""
-                prog = item.get("progress")
-                pct = (
-                    f" {min(100, int(prog['current'] * 100 / prog['total']))}%"
-                    if prog and prog.get("total")
-                    else ""
-                )
+                badge = compact_job_status(item)
                 title = (item.get("title") or "").strip()[:24]
                 media = item["media"]
                 summary = f"{media['video']}视频" if media["video"] else f"{media['photo']}图"
                 lines.append(
-                    f"`#{no}` **{item['state_label']}{pct}**{arc_tag} · {summary} · {fmt_bytes(item['size_bytes'])}"
+                    f"`#{no}` **{badge}** · {summary} · {fmt_bytes(item['size_bytes'])}"
                     + (f"\n    {title}" if title else "")
                 )
 
@@ -269,6 +273,31 @@ class BotUIRouter:
         ]
         if job.get("title"):
             lines.append(f"标题：{job['title']}")
+        prog = job.get("progress")
+        if prog and job["state"] not in {"succeeded", "failed", "cancelled"} and not job.get("held"):
+            phase = str(prog.get("phase") or "")
+            detail = prog.get("detail_code")
+            if phase == "downloading":
+                lines.append(
+                    format_transfer_line(
+                        "⬇️", "下载中", prog.get("current"), prog.get("total"),
+                        item_index=prog.get("item_index"), item_total=prog.get("item_total"),
+                    )
+                )
+            elif phase == "publishing" and detail == "uploading":
+                lines.append(
+                    format_transfer_line(
+                        "⬆️", "上传频道中", prog.get("current"), prog.get("total"),
+                        item_index=prog.get("item_index"), item_total=prog.get("item_total"),
+                    )
+                )
+            else:
+                icon, verb = describe_progress_phase(phase, detail_code=detail)
+                pct = progress_percent(prog.get("current"), prog.get("total"))
+                if phase == "publishing" and pct is not None and (prog.get("total") or 0) > 1:
+                    lines.append(f"{icon} **{verb} {pct}%** · `{format_progress_bar(pct)}`")
+                else:
+                    lines.append(f"{icon} **{verb}…**")
         media = job["media"]
         lines.append(
             f"媒体：{media['video']} 视频 / {media['photo']} 图片 / {media['document']} 文件 · {fmt_bytes(job['size_bytes'])}"
@@ -278,6 +307,16 @@ class BotUIRouter:
         arc = job.get("archive")
         if arc:
             lines.append(f"网盘归档：{arc['state_label']}（{arc['stored']}/{arc['objects']}）")
+            arc_prog = arc.get("progress")
+            if arc_prog and arc_prog.get("detail_code") == "uploading":
+                lines.append(
+                    format_transfer_line(
+                        "☁️", "上传网盘中", arc_prog.get("current"), arc_prog.get("total"),
+                        item_index=arc_prog.get("item_index"), item_total=arc_prog.get("item_total"),
+                    )
+                )
+            elif arc_prog and arc_prog.get("detail_code") == "verifying":
+                lines.append("☁️ **校验网盘完整性中…**")
             lines.append(f"路径：`{arc['path']}`")
             if arc.get("error"):
                 lines.append(f"⚠️ 网盘异常：{arc['error']['title']}")
@@ -418,8 +457,21 @@ class BotUIRouter:
                     already_answered = len(parts) > 2 and parts[2] == "dl"
                     toast, view = await self._douyin.handle_action(chat_id, sender_id, parts[2:], event)
             elif section == "pk":
+                pk_sub = parts[2] if len(parts) > 2 else ""
+                if pk_sub in {"o", "p", "ref", "go"}:
+                    already_answered = True
+                    if pk_sub == "go":
+                        mode_hint = "仅存网盘" if len(parts) > 3 and parts[3] == "arc" else "发频道+存网盘"
+                        hint = f"🚀 正在提交{mode_hint}任务…"
+                    else:
+                        hint = "🔍 正在读取频道视频列表…"
+                    await event.answer(hint)
                 toast, view = await self._pick.handle_pick_action(sender_id, parts[2:])
             elif section == "src":
+                src_sub = parts[2] if len(parts) > 2 else ""
+                if src_sub == "dl":
+                    already_answered = True
+                    await event.answer("🔍 正在读取已加入频道…")
                 toast, view = await self._pick.handle_source_action(sender_id, parts[2:])
             elif section == "jb":
                 fkey = parts[2] if len(parts) > 2 else "running"
@@ -440,15 +492,27 @@ class BotUIRouter:
                     fn, done_msg = action_map[act]
                     await fn(jid)
                     toast = done_msg
+                    if act in {"r", "a", "u"} and self._live_tracker is not None:
+                        await self._live_tracker.track_jobs(chat_id, [jid])
                     view = await self.render_job_detail(jid)
             elif section == "jra":
                 res = await self._control.retry_all()
                 toast = f"已重试 {res['retried']} 任务 / {res['archives']} 归档"
+                if self._live_tracker is not None and (res.get("retried") or res.get("archives")):
+                    running_now = await self._control.jobs("running", 0, page_size=6)
+                    active_ids = [item["id"] for item in running_now.get("items") or []]
+                    if active_ids:
+                        await self._live_tracker.track_jobs(chat_id, active_ids)
                 view = await self.render_jobs("failed", 0)
             elif section == "st":
                 sub = parts[2] if len(parts) > 2 else ""
                 note = ""
                 if sub == "probe":
+                    try:
+                        wait_text, wait_btns = await self.render_storage("🔍 正在检测网盘连通性…")
+                        await event.edit(wait_text, buttons=wait_btns, link_preview=False)
+                    except Exception:  # noqa: BLE001
+                        pass
                     res = await self._control.probe_archive()
                     if res.get("ok"):
                         note = f"✅ 网盘连接正常（延迟 {res.get('latency_ms', 0)} ms）"
@@ -486,11 +550,15 @@ class BotUIRouter:
                 toast = await self._on_collection_action(chat_id, sender_id, parts[2])
                 view = await self.render_home(chat_id, sender_id)
         except BotControlError as exc:
-            await event.answer(str(exc), alert=True)
+            if not already_answered:
+                await event.answer(str(exc), alert=True)
+            else:
+                await self._client.send_message(chat_id, f"⚠️ {exc}", link_preview=False)
             return
         except Exception as exc:  # noqa: BLE001
             log_event(self._log, logging.WARNING, "telegram.ui.callback_failed", exception_type=type(exc).__name__)
-            await event.answer("操作失败，请稍后重试", alert=True)
+            if not already_answered:
+                await event.answer("操作失败，请稍后重试", alert=True)
             return
 
         if not already_answered:

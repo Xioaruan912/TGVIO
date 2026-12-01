@@ -11,6 +11,7 @@ import signal
 from tgvio.adapters.douyin_resolver import DouyinResolver
 from tgvio.adapters.telegram.bot_ui import BotUIRouter
 from tgvio.adapters.telegram.bot_ui_douyin import BotDouyinUI
+from tgvio.adapters.telegram.live_progress import LiveJobTracker
 from tgvio.adapters.telegram.discussion_resolver import BotApiDiscussionResolver
 from tgvio.adapters.telegram.intake_runtime import TelethonIntakeRuntime
 from tgvio.adapters.telegram.media_downloader import TelethonMediaDownloader
@@ -424,12 +425,14 @@ async def run(*, check_only: bool = False) -> None:
             douyin_resolver,
             temp_root=settings.download_dir,
         )
+        live_tracker = LiveJobTracker(gateway.client, bot_control)
         bot_ui = BotUIRouter(
             gateway.client,
             bot_control,
             allowed_users=settings.allowed_users,
             source=source_coordinator,
             douyin=bot_douyin,
+            live_tracker=live_tracker,
             draft_summary=intake_runtime.draft_summary,
             on_collection_action=intake_runtime.handle_collection_ui_action,
         )
@@ -523,6 +526,7 @@ async def run(*, check_only: bool = False) -> None:
                 for sig in registered_signals:
                     loop.remove_signal_handler(sig)
         finally:
+            await live_tracker.stop()
             await alert_runtime.stop()
             await maintenance_runtime.stop()
             await notification_runtime.stop()
