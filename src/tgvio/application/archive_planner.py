@@ -20,12 +20,14 @@ from tgvio.domain.job import Job, MediaItem, MediaKind
 
 ARCHIVE_LAYOUT_VERSION = "tgvio.archive/v1"
 ARCHIVE_LAYOUT_VERSION_V2 = "tgvio.archive/v2"
+ARCHIVE_LAYOUT_VERSION_CLEAN = "tgvio.archive/clean"
 # A cover is a small still. Anything larger is not a cover and is refused rather
 # than shipped, so a package never grows by an unbounded amount.
 MAX_COVER_BYTES = 1_000_000
 COVER_ALGORITHM = "reuse-publish-thumbnail-v1"
 CoverProvider = Callable[["Job", "MediaItem"], Path | None]
 _CONTROL_RE = re.compile(r"[\x00-\x1f\x7f/\\]+")
+_UNSAFE_SEGMENT_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f\x7f]+')
 
 
 class ArchivePlanningError(RuntimeError):
@@ -83,10 +85,16 @@ class ArchivePlanner:
         self._remote_root = self._normalize_remote_root(remote_root)
         self._cover_provider = cover_provider
         self._profile = profile or ArchiveProfileSnapshot()
-        self._layout = "v2" if str(layout).lower() == "v2" else "v1"
-        self._layout_version = (
-            ARCHIVE_LAYOUT_VERSION_V2 if self._layout == "v2" else ARCHIVE_LAYOUT_VERSION
-        )
+        normalized_layout = str(layout).strip().lower()
+        if normalized_layout == "clean":
+            self._layout = "clean"
+            self._layout_version = ARCHIVE_LAYOUT_VERSION_CLEAN
+        elif normalized_layout == "v2":
+            self._layout = "v2"
+            self._layout_version = ARCHIVE_LAYOUT_VERSION_V2
+        else:
+            self._layout = "v1"
+            self._layout_version = ARCHIVE_LAYOUT_VERSION
 
     @property
     def profile(self) -> ArchiveProfileSnapshot:
@@ -116,7 +124,15 @@ class ArchivePlanner:
         package_name = (
             f"{stamp.strftime('%Y%m%d-%H%M%S')}__media-{len(candidates):03d}__{job.id[:10]}"
         )
-        if self._layout == "v2" and day and day_seq is not None:
+        if self._layout == "clean":
+            day_dir = day or stamp.strftime("%Y-%m-%d")
+            folder_slug = self._clean_folder_slug(job, candidates)
+            if day_seq is not None:
+                folder = f"{int(day_seq):02d}_{folder_slug}" if folder_slug else f"{int(day_seq):02d}"
+            else:
+                folder = folder_slug or package_name
+            relative_remote_path = f"{day_dir}/{folder}"
+        elif self._layout == "v2" and day and day_seq is not None:
             relative_remote_path = f"{day}/{int(day_seq)}"
         else:
             relative_remote_path = (
@@ -137,8 +153,16 @@ class ArchivePlanner:
             if not item.sha256:
                 raise ArchivePlanningError(f"sha256 missing for item {item.index}")
             size = local.stat().st_size
-            remote_name = self._remote_name(object_index, item, local, layout=self._layout)
-            remote_relpath = remote_name if self._layout == "v2" else f"media/{remote_name}"
+            remote_name = self._remote_name(
+                object_index,
+                item,
+                local,
+                layout=self._layout,
+                total_items=len(candidates),
+            )
+            remote_relpath = (
+                remote_name if self._layout in {"v2", "clean"} else f"media/{remote_name}"
+            )
             # Two items can legitimately share content (duplicate forwards), which
             # would otherwise collide on UNIQUE(package_id, remote_relpath) and
             # fail the whole job during prepare. Keep every object addressable.
@@ -157,7 +181,7 @@ class ArchivePlanner:
                 )
             )
             media_manifest.append(self._manifest_item(item, remote_relpath, size))
-            if self._cover_provider is None or item.kind is not MediaKind.VIDEO:
+            if self._layout == "clean" or self._cover_provider is None or item.kind is not MediaKind.VIDEO:
                 continue
             cover_path = self._cover_for(job, item)
             if cover_path is None:
@@ -235,6 +259,12 @@ class ArchivePlanner:
     @staticmethod
     def render_tree(plan: ArchivePlan) -> str:
         package = plan.package
+        if package.layout_version == ARCHIVE_LAYOUT_VERSION_CLEAN:
+            lines = [f"{package.remote_path}/"]
+            for index, item in enumerate(package.objects):
+                branch = "└──" if index == len(package.objects) - 1 else "├──"
+                lines.append(f"{branch} {Path(item.remote_relpath).name}")
+            return "\n".join(lines)
         if package.layout_version == ARCHIVE_LAYOUT_VERSION_V2:
             lines = [f"{package.remote_path}/"]
             for index, item in enumerate(package.objects):
@@ -280,6 +310,21 @@ class ArchivePlanner:
             counter += 1
 
     @classmethod
+    def _clean_folder_slug(cls, job: Job, candidates: list[MediaItem]) -> str:
+        raw = str(job.policy.get("source_label") or "").strip().lstrip("@")
+        if not raw:
+            for item in candidates:
+                caption = str(item.caption or "").strip()
+                if caption:
+                    raw = caption.splitlines()[0].strip()
+                    break
+        cleaned = _UNSAFE_SEGMENT_RE.sub("_", raw)
+        cleaned = re.sub(r"\s+", "_", cleaned).strip("._ ")
+        if cleaned in {"", ".", ".."}:
+            return ""
+        return cleaned[:48]
+
+    @classmethod
     def _remote_name(
         cls,
         object_index: int,
@@ -287,10 +332,27 @@ class ArchivePlanner:
         local: Path,
         *,
         layout: str = "v1",
+        total_items: int = 1,
     ) -> str:
         original = (item.name or local.name or f"media-{object_index + 1}").strip()
         name = Path(original).name
         name = _CONTROL_RE.sub("_", name).strip().strip(".")
+        if layout == "clean":
+            safe = _UNSAFE_SEGMENT_RE.sub("_", name).strip("._ ")
+            suffix = Path(safe).suffix[:16]
+            if not suffix:
+                suffix = ".mp4" if item.kind == MediaKind.VIDEO else ".jpg" if item.kind == MediaKind.PHOTO else ".bin"
+            stem = safe[: -len(suffix)] if safe.endswith(suffix) else safe
+            stem = re.sub(r"\s+", "_", stem).strip("._ ")
+            if not stem or stem in {".", ".."}:
+                caption_lead = str(item.caption or "").strip().splitlines()[0] if str(item.caption or "").strip() else ""
+                stem = re.sub(r"\s+", "_", _UNSAFE_SEGMENT_RE.sub("_", caption_lead)).strip("._ ")[:48]
+            if not stem:
+                stem = f"{item.kind.value}_{object_index + 1:02d}"
+            stem = stem[:120]
+            if total_items > 1:
+                return f"{object_index + 1:02d}_{stem}{suffix}"
+            return f"{stem}{suffix}"
         if layout == "v2":
             digest = (item.sha256 or "")[:12]
             suffix = Path(name).suffix[:16]

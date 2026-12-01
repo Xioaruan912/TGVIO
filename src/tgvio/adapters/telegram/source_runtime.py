@@ -175,6 +175,7 @@ class SourceCoordinator:
         page_size: int = 10,
         since=None,
         refresh: bool = False,
+        videos_only: bool = False,
     ) -> tuple[list[SourceMediaSummary], bool, str]:
         """Recent media groups of one source (newest first, albums collapsed).
 
@@ -187,7 +188,7 @@ class SourceCoordinator:
             return ([], False, "")
         chat_id, label = target
         offset = max(0, int(page)) * int(page_size)
-        key = (int(chat_id), str(since), int(page_size), offset)
+        key = (int(chat_id), str(since), int(page_size), offset, bool(videos_only))
         if not refresh:
             cached = self._scan_cache.get(key)
             if cached is not None and time.monotonic() - cached[0] < _SCAN_CACHE_SECONDS:
@@ -195,6 +196,7 @@ class SourceCoordinator:
         learned, released = await self._ad_fingerprints(chat_id)
         submitted = await self._submitted_ids(chat_id)
         done = await self._done_fingerprints(chat_id)
+        extra = {"videos_only": True} if videos_only else {}
         summaries, has_more = await self._reader.list_recent_media(
             chat_id,
             limit=page_size,
@@ -204,6 +206,7 @@ class SourceCoordinator:
             released=released,
             submitted=submitted,
             done=done,
+            **extra,
         )
         self._scan_cache[key] = (time.monotonic(), list(summaries), bool(has_more))
         if len(self._scan_cache) > _SCAN_CACHE_ENTRIES:
@@ -764,7 +767,14 @@ class SourceCoordinator:
         if client is None:
             raise SourceLoginError("请先登录来源账号")
         try:
-            entity = await client.get_entity(entry)
+            lookup: str | int = int(entry) if entry.lstrip("-").isdigit() else entry
+            try:
+                entity = await client.get_entity(lookup)
+            except Exception:
+                get_dialogs = getattr(client, "get_dialogs", None)
+                if callable(get_dialogs):
+                    await get_dialogs(limit=500)
+                entity = await client.get_entity(lookup)
             from telethon import utils
 
             resolved = int(utils.get_peer_id(entity))
@@ -816,8 +826,16 @@ class SourceCoordinator:
         reader = self._reader
         if reader is None:
             return []
+        title_fn = getattr(reader, "title_for", reader.label_for)
+        restricted_fn = getattr(reader, "is_restricted", lambda _cid: False)
         return [
-            {"index": index, "id": str(int(chat_id)), "label": reader.label_for(chat_id)}
+            {
+                "index": index,
+                "id": str(int(chat_id)),
+                "label": reader.label_for(chat_id),
+                "title": title_fn(chat_id),
+                "restricted": bool(restricted_fn(chat_id)),
+            }
             for index, chat_id in enumerate(reader.ordered_chats())
         ]
 

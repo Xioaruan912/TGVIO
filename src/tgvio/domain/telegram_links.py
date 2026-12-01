@@ -1,13 +1,15 @@
-"""Pure parsing of Telegram message links.
+"""Pure parsing of Telegram message links (including private/restricted channels).
 
-Only message links are accepted. Invite links, usernames without a message id
-and non-Telegram URLs return ``None`` so the caller can fall back to the normal
-URL pipeline.
+Supports standard channel/group links, private ``/c/<id>/<msg>`` links, forum
+topic links ``/c/<id>/<topic>/<msg>``, comment query links ``?comment=<id>``,
+native ``tg://privatepost`` / ``tg://resolve`` deep links, multi-link messages,
+and compact ranges like ``https://t.me/c/123456/100-105``.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
+import re
 from urllib.parse import parse_qs, urlsplit
 
 _TME_HOSTS = {
@@ -18,6 +20,12 @@ _TME_HOSTS = {
     "telegram.dog",
     "www.telegram.dog",
 }
+_MAX_RANGE_SPAN = 30
+_TOKEN_RE = re.compile(
+    r"(?:https?://)?(?:www\.)?(?:t\.me|telegram\.me|telegram\.dog)/[^\s<>\"']+|tg://[^\s<>\"']+",
+    re.IGNORECASE,
+)
+_RANGE_RE = re.compile(r"^(\d+)-(\d+)$")
 
 
 @dataclass(frozen=True, slots=True)
@@ -35,39 +43,101 @@ def _chat_ref(value: str) -> str | int:
     return f"@{raw}"
 
 
-def parse_telegram_link(value: str | None) -> TelegramLink | None:
-    text = (value or "").strip()
+def _parse_single_or_range(value: str, *, max_range: int = _MAX_RANGE_SPAN) -> list[TelegramLink]:
+    text = (value or "").strip().rstrip(".,;:!?)]}>")
     if not text:
-        return None
+        return []
 
-    if text.startswith("tg://"):
+    if text.lower().startswith("tg://"):
         parts = urlsplit(text)
         query = parse_qs(parts.query)
+        host = (parts.hostname or "").lower()
+        if host == "privatepost":
+            channel = (query.get("channel") or [""])[0].strip()
+            post = (query.get("post") or [""])[0].strip()
+            if channel.isdigit() and post.isdigit():
+                return [TelegramLink(chat=int(f"-100{channel}"), message_id=int(post))]
+            return []
         domain = (query.get("domain") or [""])[0].strip()
         post = (query.get("post") or [""])[0].strip()
         if domain and post.isdigit():
-            return TelegramLink(chat=_chat_ref(domain), message_id=int(post))
-        return None
+            return [TelegramLink(chat=_chat_ref(domain), message_id=int(post))]
+        return []
 
     parts = urlsplit(text if "://" in text else f"https://{text}")
     if (parts.hostname or "").lower() not in _TME_HOSTS:
-        return None
+        return []
+
+    query = parse_qs(parts.query)
+    comment_raw = (query.get("comment") or [""])[0].strip()
 
     segments = [segment for segment in parts.path.split("/") if segment]
     if len(segments) < 2:
-        return None
+        return []
     head = segments[0]
     if head.lower() == "c":
-        # /c/<internal_channel_id>/<message_id>
-        if len(segments) < 3 or not segments[1].isdigit() or not segments[2].isdigit():
-            return None
-        return TelegramLink(chat=int(f"-100{segments[1]}"), message_id=int(segments[2]))
-    if head.startswith("+") or head.lower() == "joinchat":
-        return None
-    if not segments[1].isdigit():
-        return None
-    return TelegramLink(chat=_chat_ref(head), message_id=int(segments[1]))
+        # /c/<internal_channel_id>/<message_id> or /c/<internal_channel_id>/<topic_id>/<message_id>
+        if len(segments) < 3 or not segments[1].isdigit():
+            return []
+        chat: str | int = int(f"-100{segments[1]}")
+        msg_token = segments[-1]
+        if len(segments) >= 4 and not segments[2].isdigit():
+            return []
+    elif head.startswith("+") or head.lower() == "joinchat":
+        return []
+    else:
+        # /<username>/<message_id> or /<username>/<topic_id>/<message_id>
+        chat = _chat_ref(head)
+        msg_token = segments[-1]
+        if len(segments) >= 3 and not segments[1].isdigit():
+            return []
+
+    if comment_raw.isdigit() and msg_token.isdigit():
+        return [TelegramLink(chat=chat, message_id=int(comment_raw))]
+
+    if msg_token.isdigit():
+        return [TelegramLink(chat=chat, message_id=int(msg_token))]
+
+    range_match = _RANGE_RE.match(msg_token)
+    if range_match:
+        start = int(range_match.group(1))
+        end = int(range_match.group(2))
+        if start > end:
+            start, end = end, start
+        if end - start + 1 > max(1, int(max_range)):
+            end = start + max(1, int(max_range)) - 1
+        return [TelegramLink(chat=chat, message_id=mid) for mid in range(start, end + 1)]
+
+    return []
+
+
+def parse_telegram_link(value: str | None) -> TelegramLink | None:
+    links = _parse_single_or_range(value or "", max_range=1)
+    return links[0] if len(links) == 1 else None
+
+
+def extract_telegram_links(value: str | None, *, max_links: int = _MAX_RANGE_SPAN) -> list[TelegramLink]:
+    """Extract one or more Telegram message links (and ranges) from arbitrary text."""
+
+    text = (value or "").strip()
+    if not text:
+        return []
+    direct = _parse_single_or_range(text, max_range=max_links)
+    if direct:
+        return direct[:max_links]
+    found: list[TelegramLink] = []
+    seen: set[tuple[str | int, int]] = set()
+    for match in _TOKEN_RE.finditer(text):
+        for link in _parse_single_or_range(match.group(0), max_range=max_links):
+            key = (link.chat, link.message_id)
+            if key in seen:
+                continue
+            seen.add(key)
+            found.append(link)
+            if len(found) >= max_links:
+                return found
+    return found
 
 
 def is_telegram_link(value: str | None) -> bool:
-    return parse_telegram_link(value) is not None
+    return bool(extract_telegram_links(value, max_links=1))

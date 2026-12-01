@@ -1,12 +1,11 @@
-# Bot局部约定
+# Bot 局部约定
 
-继承根AGENTS.md；本文件约束src/tgvio。
+继承根 AGENTS.md；本文件约束 `src/tgvio`。
 
-- main.py只装配；application以ports访问能力；handler不写SQL。
-- SQLite Job、claim、effect/receipt为真相。并发下载、有序发布、归档独立、恢复和幂等不得被重构改变。
-- partial/uncertain不盲目重发；外部IO不能持有数据库事务。
-- Bot只做采集：收集、组合、发布、归档。保留spoiler、10项相册分卷、讨论组实际线程根、封面发布与源内容主动选择语义；收藏、删除、封面与副本归 PPVIO（独立项目），不在这里加回。
-- ffmpeg/yt-dlp/WebDAV有界预算、超时和取消必须保留，归档失败保护缓存。
-- 新配置同步根.env.example；新schema只添加immutable migration。
-- 所有测试用fake；不得在WSL启动生产身份。用根scripts/check.sh验证，应用发布走既有deploy_hostdzire.py。
-- 不把临时诊断、交接或线上版本追加到本规范。
+- `main.py` 只装配；`application` 通过 `ports` 访问能力；Telegram handler 不直接写 SQL。
+- SQLite Job、claim、effect/receipt 为真相。并发下载、有序发布、归档独立、恢复和幂等不得被重构破坏。
+- partial/uncertain 不盲目重发；外部 IO 不能持有数据库事务。
+- 媒体分类统一经由 `adapters/telegram/media_classify.py`，确保禁转频道的文档伪装视频（`.mkv`/`.mp4`/`DocumentAttributeVideo`）被准确识别且过滤贴纸/GIF。
+- ffmpeg / yt-dlp / WebDAV 有界预算、超时和取消必须保留；归档失败保护本地缓存，确认归档成功后立即清理对应缓存。
+- 新配置同步根 `.env.example`；新 schema 只添加不可变 migration。
+- 所有测试离线用 fake；提交前跑 `bash scripts/check.sh`，生产发布走 `scripts/deploy_hostdzire.py`。

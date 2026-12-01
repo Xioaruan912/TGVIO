@@ -18,7 +18,6 @@ REQUIRED = (
     "src/tgvio/AGENTS.md",
     "docs/README.md", "docs/development/README.md",
     "docs/development/ARCHITECTURE.md", "docs/operations/README.md",
-    "docs/archive/README.md", "docs/refactor-v2/README.md",
     "scripts/check.sh", "scripts/repository_hygiene.py",
 )
 GOVERNANCE_LIMIT = 160

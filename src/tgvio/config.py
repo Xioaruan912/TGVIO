@@ -312,9 +312,9 @@ class Settings:
         archive_verify_interval_seconds = _int("TGVIO_ARCHIVE_VERIFY_INTERVAL_SECONDS", 20)
         if not 1 <= archive_verify_interval_seconds <= 600:
             raise ConfigError("TGVIO_ARCHIVE_VERIFY_INTERVAL_SECONDS out of range")
-        archive_layout = os.getenv("TGVIO_ARCHIVE_LAYOUT", "v2").strip().lower() or "v2"
-        if archive_layout not in {"v1", "v2"}:
-            raise ConfigError("TGVIO_ARCHIVE_LAYOUT must be v1/v2")
+        archive_layout = os.getenv("TGVIO_ARCHIVE_LAYOUT", "clean").strip().lower() or "clean"
+        if archive_layout not in {"v1", "v2", "clean"}:
+            raise ConfigError("TGVIO_ARCHIVE_LAYOUT must be clean/v1/v2")
         if archive_enabled:
             parsed = urllib.parse.urlsplit(archive_url)
             if parsed.scheme not in {"http", "https"} or not parsed.hostname:

@@ -19,6 +19,14 @@ from typing import Iterable
 from telethon import TelegramClient, events
 from telethon.tl import functions, types
 
+from tgvio.adapters.telegram.bot_ui import (
+    BTN_BEGIN,
+    BTN_END,
+    BTN_HOME,
+    BTN_JOBS,
+    BTN_PICK,
+    collection_inline_buttons,
+)
 from tgvio.adapters.telegram.intake_media import IntakeMediaMixin
 from tgvio.application.intake import IncomingMedia, IntakeAcceptResult, IntakeService
 from tgvio.application.job_control import JobCancelRequested, JobHoldRequested
@@ -70,6 +78,7 @@ class TelethonIntakeRuntime(IntakeMediaMixin):
         self._console_url = console_url.strip()
         self._source_reader = None
         self._source_owner_id: int | None = None
+        self._ui = None
         self._log = logging.getLogger("tgvio.telegram.intake")
         self._tasks: set[asyncio.Task] = set()
         self._pending_batches: dict[tuple[int, int], _PendingBatch] = {}
@@ -99,19 +108,21 @@ class TelethonIntakeRuntime(IntakeMediaMixin):
         )
 
     async def configure_menu(self) -> None:
-        """Register minimal manual collection commands and console entry."""
+        """Register minimal Bot commands for manual collection, picking, and control."""
 
         try:
             await self._client(functions.bots.SetBotCommandsRequest(
                 scope=types.BotCommandScopeDefault(), lang_code="",
                 commands=[
+                    types.BotCommand(command="start", description="打开控制台与底部快捷栏"),
+                    types.BotCommand(command="pick", description="挑选禁转频道与来源视频"),
                     types.BotCommand(command="begin", description="开始手动收集媒体与链接（重启不丢）"),
-                    types.BotCommand(command="end", description="结束收集并合并发布（加 archive 仅存网盘）"),
+                    types.BotCommand(command="end", description="结束收集并发布+存网盘（加 archive 仅存网盘）"),
                     types.BotCommand(command="end_archive", description="结束收集并仅归档到网盘（不发频道）"),
                     types.BotCommand(command="undo", description="撤回上一条暂存的媒体或文字"),
                     types.BotCommand(command="cancel", description="取消当前收集并清空暂存"),
+                    types.BotCommand(command="jobs", description="查看任务队列与一键重试"),
                     types.BotCommand(command="status", description="查看当前收集与队列状态"),
-                    types.BotCommand(command="start", description="打开网页控制台与使用说明"),
                 ],
             ))
             await self._client(functions.bots.SetBotMenuButtonRequest(
@@ -119,6 +130,37 @@ class TelethonIntakeRuntime(IntakeMediaMixin):
             ))
         except Exception as exc:  # noqa: BLE001 - the menu is cosmetic
             log_event(self._log, logging.WARNING, "telegram.menu.failed", exception_type=type(exc).__name__)
+
+    def attach_ui(self, ui) -> None:
+        self._ui = ui
+
+    def draft_summary(self, chat_id: int, sender_id: int) -> tuple[bool, int, int]:
+        collection = self._manual_collections.get((int(chat_id), int(sender_id)))
+        if collection is None:
+            return (False, 0, 0)
+        return (True, len(collection.media), len(collection.captions))
+
+    async def handle_collection_ui_action(self, chat_id: int, sender_id: int, action: str) -> str:
+        key = (int(chat_id), int(sender_id))
+        if action == "toggle":
+            if key in self._manual_collections:
+                await self._end_collection(chat_id, sender_id, archive_only=False)
+                return "已结束收集并提交"
+            await self._begin_collection(chat_id, sender_id)
+            return "已开始手动收集"
+        if action == "pub":
+            await self._end_collection(chat_id, sender_id, archive_only=False)
+            return "已合并提交（发频道+存网盘）"
+        if action == "arc":
+            await self._end_collection(chat_id, sender_id, archive_only=True)
+            return "已提交为仅存网盘"
+        if action == "undo":
+            await self._undo_collection(chat_id, sender_id)
+            return "已撤回上一条"
+        if action == "can":
+            await self._cancel_collection(chat_id, sender_id)
+            return "已取消并清空草稿"
+        return ""
 
     async def stop(self) -> None:
         for collection in self._manual_collections.values():
@@ -183,17 +225,43 @@ class TelethonIntakeRuntime(IntakeMediaMixin):
         chat_id = int(event.chat_id)
         sender_id = int(event.sender_id)
         raw_text = (event.raw_text or "").strip()
+        if raw_text in {BTN_BEGIN, BTN_END, BTN_PICK, BTN_JOBS, BTN_HOME}:
+            if raw_text == BTN_BEGIN:
+                await self._begin_collection(chat_id, sender_id)
+            elif raw_text == BTN_END:
+                await self._end_collection(chat_id, sender_id, archive_only=False)
+            elif raw_text == BTN_PICK and self._ui is not None:
+                await self._ui.send_picker(chat_id, sender_id)
+            elif raw_text == BTN_JOBS and self._ui is not None:
+                await self._ui.send_jobs(chat_id, "running")
+            elif raw_text == BTN_HOME and self._ui is not None:
+                await self._ui.send_home(chat_id, sender_id, with_keyboard=False)
+            raise events.StopPropagation
+
         if raw_text.startswith("/"):
             parts = raw_text.split()
             cmd = parts[0].split("@", 1)[0].lower()
             arg = parts[1].lower() if len(parts) > 1 else ""
             if cmd == "/start":
-                await self._safe_send(
-                    chat_id,
-                    self._console_text(
-                        "手动收集模式：/begin 开始收集 → 转发视频/图片/链接 → /end 合并发布（/end archive 或 /end_archive 仅存网盘，/undo 撤回上一条，/cancel 取消，/status 查看状态）。"
-                    ),
-                )
+                if self._ui is not None:
+                    await self._ui.send_home(chat_id, sender_id, with_keyboard=True)
+                else:
+                    await self._safe_send(
+                        chat_id,
+                        self._console_text(
+                            "手动收集模式：/begin 开始收集 → 转发视频/图片/链接 → /end 合并发布（/end archive 或 /end_archive 仅存网盘，/undo 撤回上一条，/cancel 取消，/status 查看状态）。"
+                        ),
+                    )
+            elif cmd == "/pick":
+                if self._ui is not None:
+                    await self._ui.send_picker(chat_id, sender_id)
+                else:
+                    await self._safe_send(chat_id, "频道挑选功能尚未就绪。")
+            elif cmd == "/jobs":
+                if self._ui is not None:
+                    await self._ui.send_jobs(chat_id, "running")
+                else:
+                    await self._status_report(chat_id, sender_id)
             elif cmd == "/begin":
                 await self._begin_collection(chat_id, sender_id)
             elif cmd == "/end":
@@ -209,6 +277,12 @@ class TelethonIntakeRuntime(IntakeMediaMixin):
                 await self._status_report(chat_id, sender_id)
             raise events.StopPropagation
 
+        if raw_text and self._ui is not None and getattr(event.message, "media", None) is None:
+            reply = await self._ui.handle_pending_text(raw_text)
+            if reply is not None:
+                await self._safe_send(chat_id, reply)
+                raise events.StopPropagation
+
         key = (chat_id, sender_id)
         collection = self._manual_collections.get(key)
         incoming = self._from_message(event.message, chat_id)
@@ -219,14 +293,17 @@ class TelethonIntakeRuntime(IntakeMediaMixin):
             await self._collect_manual(collection, [incoming])
             return
         if self._source_reader is not None and raw_text and is_telegram_link(raw_text):
-            if collection is None:
-                await self._notify_unbegun(chat_id, sender_id)
-                return
             media = await self._source_reader.resolve_link(raw_text)
-            if media:
+            if not media:
+                await self._safe_send(
+                    chat_id,
+                    "⚠️ 读不到这个 Telegram 链接：请确认个人号已加入该频道、链接指向媒体消息，或先点「🔒 禁转挑选」浏览。",
+                )
+                return
+            if collection is not None:
                 await self._collect_manual(collection, media)
             else:
-                await self._safe_send(chat_id, "⚠️ 读不到这个 Telegram 链接：可能你的账号不在那个频道，或消息已删除。")
+                await self._accept_and_schedule(chat_id, sender_id, media)
             return
         if self._settings.url_enabled:
             try:
@@ -286,9 +363,15 @@ class TelethonIntakeRuntime(IntakeMediaMixin):
         )
         self._unbegun_notice_at.pop(key, None)
         await self._persist_manual_collection(key)
+        buttons = (
+            collection_inline_buttons(archive_enabled=bool(getattr(self._settings, "archive_enabled", True)))
+            if self._ui is not None
+            else None
+        )
         await self._safe_send(
             chat_id,
-            "🟢 已开始手动收集（会话已持久化，重启不丢）。\n请依次转发视频、图片、链接或附带文字；发完后发 /end 合并发布，/end_archive 仅存网盘，/undo 撤回上一条，/cancel 取消。",
+            "🟢 已开始手动收集（会话已持久化，重启不丢）。\n请依次转发视频、图片、禁转频道链接或文字；发完点下方按钮或发送 /end 提交。",
+            buttons=buttons,
         )
 
     async def _end_collection(self, chat_id: int, sender_id: int, *, archive_only: bool = False) -> None:
@@ -499,14 +582,22 @@ class TelethonIntakeRuntime(IntakeMediaMixin):
         if collection is None:
             return
         text_part = f" · {len(collection.captions)} 条文字" if collection.captions else ""
-        text = f"📥 已暂存 {len(collection.media)} 个媒体{text_part}。继续转发或发送 /end 提交，/cancel 取消。"
+        text = f"📥 已暂存 {len(collection.media)} 个媒体{text_part}。继续转发或点下方按钮提交。"
+        buttons = (
+            collection_inline_buttons(archive_enabled=bool(getattr(self._settings, "archive_enabled", True)))
+            if self._ui is not None
+            else None
+        )
         if collection.ack_message_id is not None and hasattr(self._client, "edit_message"):
             try:
-                await self._client.edit_message(collection.chat_id, collection.ack_message_id, text)
+                if buttons is not None:
+                    await self._client.edit_message(collection.chat_id, collection.ack_message_id, text, buttons=buttons)
+                else:
+                    await self._client.edit_message(collection.chat_id, collection.ack_message_id, text)
                 return
             except Exception:  # noqa: BLE001 - fall back to posting a fresh status line
                 pass
-        message = await self._safe_send(collection.chat_id, text)
+        message = await self._safe_send(collection.chat_id, text, buttons=buttons)
         message_id = getattr(message, "id", None)
         if message_id is not None:
             collection.ack_message_id = int(message_id)
@@ -589,9 +680,7 @@ class TelethonIntakeRuntime(IntakeMediaMixin):
         return self.list_manual_collections()
 
     def _console_text(self, lead: str) -> str:
-        if not self._console_url:
-            return lead
-        return f"{lead}\n挑选频道里的视频、看进度和设置都在控制台：{self._console_url}"
+        return lead
 
     # --------------------------------------------------------------- batching
     async def _queue_batch(self, chat_id: int, sender_id: int, media: Iterable[IncomingMedia]) -> None:
@@ -780,8 +869,10 @@ class TelethonIntakeRuntime(IntakeMediaMixin):
     def _authorized(self, sender_id: int | None) -> bool:
         return sender_id is not None and int(sender_id) in self._settings.allowed_users
 
-    async def _safe_send(self, chat_id: int, text: str):
+    async def _safe_send(self, chat_id: int, text: str, *, buttons=None):
         try:
+            if buttons is not None:
+                return await self._client.send_message(chat_id, text, buttons=buttons, link_preview=False)
             return await self._client.send_message(chat_id, text, link_preview=False)
         except Exception as exc:
             log_event(self._log, logging.WARNING, "telegram.send.failed", "Failed to send a message",

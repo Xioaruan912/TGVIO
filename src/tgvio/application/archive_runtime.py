@@ -83,7 +83,7 @@ class ArchiveService:
         return package
 
     async def _build_plan(self, job: Job):
-        if self._planner.layout == "v2":
+        if self._planner.layout in {"v2", "clean"}:
             day = _beijing_day(job.created_at)
             day_seq = await self._repository.next_archive_day_seq(day)
             return self._planner.plan(job, day=day, day_seq=day_seq)

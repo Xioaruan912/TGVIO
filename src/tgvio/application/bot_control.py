@@ -1,16 +1,16 @@
-"""What the web console can see and do, as JSON-ready values.
+"""Application-layer control service for the Telegram Bot interactive UI.
 
-The HTTP adapter (adapters/web) only authenticates, parses and serialises; every
-read and every action goes through here, reusing the services the bot already
-owns (job control, bulk retry, archive retry, cache cleanup, publish styles).
+Encapsulates status telemetry, job queries, job control actions, bulk retry,
+WebDAV health probing, cache cleanup, and user settings so the Telegram UI
+adapter never touches SQL or duplicates domain/application orchestration.
 """
 
 from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
-import shutil
 from pathlib import Path
+import shutil
 from typing import Any
 
 from tgvio.application.archive_runtime import ArchiveCanonicalCacheUnavailable
@@ -59,7 +59,6 @@ ARCHIVE_LABELS = {
     ArchivePackageState.FAILED: "备份失败",
     ArchivePackageState.CANCELLED: "已取消",
 }
-# Spoiler choices offered on the web; "ask" needed a chat round-trip and is gone.
 SPOILER_MODES = (SpoilerMode.SOURCE, SpoilerMode.ALWAYS_SPOILER, SpoilerMode.ALWAYS_NORMAL)
 SETTING_FLAGS = ("alerts_enabled", "daily_cleanup_enabled")
 JOB_FILTERS = (JobListFilter.RUNNING, JobListFilter.FAILED, JobListFilter.COMPLETED, JobListFilter.HISTORY)
@@ -74,8 +73,8 @@ _RESUMABLE = (
 )
 
 
-class ConsoleError(RuntimeError):
-    """An action the console refuses, with a message the page can show."""
+class BotControlError(RuntimeError):
+    """User-facing refusal with an actionable Chinese message."""
 
     def __init__(self, message: str, *, status: int = 409) -> None:
         super().__init__(message)
@@ -83,7 +82,7 @@ class ConsoleError(RuntimeError):
 
 
 @dataclass(frozen=True, slots=True)
-class ConsoleBaseline:
+class BotControlBaseline:
     destination: str
     cover_mode: bool
     forward_caption: bool
@@ -92,13 +91,13 @@ class ConsoleBaseline:
     download_dir: Path
 
 
-class ConsoleService:
+class BotControlService:
     def __init__(
         self,
         repository: JobRepository,
         *,
         owner_id: int,
-        baseline: ConsoleBaseline,
+        baseline: BotControlBaseline,
         control: JobControlService,
         schedule: Callable[[Job], None],
         bulk_retry: BulkRetryService,
@@ -125,21 +124,26 @@ class ConsoleService:
     def owner_id(self) -> int:
         return self._owner_id
 
+    @property
+    def archive_enabled(self) -> bool:
+        return self._baseline.archive_enabled
+
     # ------------------------------------------------------------------ jobs
-    async def jobs(self, filter: str, page: int) -> dict[str, Any]:
+    async def jobs(self, filter: str, page: int = 0, *, page_size: int = 8) -> dict[str, Any]:
         try:
             job_filter = JobListFilter(filter)
         except ValueError:
-            raise ConsoleError("unknown filter", status=400) from None
+            raise BotControlError("未知筛选条件", status=400) from None
+        size = max(1, min(int(page_size), 20))
         if job_filter == JobListFilter.FAILED:
             failures = await self._repository.page_failures(
-                owner_id=self._owner_id, page=max(0, int(page)), page_size=20
+                owner_id=self._owner_id, page=max(0, int(page)), page_size=size
             )
             entries = [(entry.job, entry.label_number, False) for entry in failures.entries]
             total, pages, current = failures.total, failures.total_pages, failures.page
         else:
             result = await self._repository.page_jobs(
-                owner_id=self._owner_id, filter=job_filter, page=max(0, int(page)), page_size=20
+                owner_id=self._owner_id, filter=job_filter, page=max(0, int(page)), page_size=size
             )
             entries = [(entry.job, entry.label_number, entry.held) for entry in result.entries]
             total, pages, current = result.total, result.total_pages, result.page
@@ -182,26 +186,26 @@ class ConsoleService:
         try:
             decision = await self._control.retry_failed(job)
         except UnsafeRetryError:
-            raise ConsoleError("频道里可能已经发出了这个任务的内容，为防重复没有重试，请去频道看一下。") from None
+            raise BotControlError("频道里可能已发出该任务内容，为防重复已阻止重试。") from None
         except ValueError:
-            raise ConsoleError("任务状态已变化，请刷新后再试。") from None
+            raise BotControlError("任务状态已变化，请刷新后再试。") from None
         self._schedule(decision.job)
         return await self.job(job_id)
 
     async def cancel(self, job_id: str) -> dict[str, Any]:
         job = await self._owned(job_id)
         try:
-            await self._control.request_cancel(job, reason=f"requested by owner {self._owner_id} (web)")
+            await self._control.request_cancel(job, reason=f"requested by owner {self._owner_id} (bot)")
         except ValueError:
-            raise ConsoleError("任务已经结束或状态已变化，无法取消。") from None
+            raise BotControlError("任务已结束或状态已变化，无法取消。") from None
         return await self.job(job_id)
 
     async def hold(self, job_id: str) -> dict[str, Any]:
         job = await self._owned(job_id)
         try:
-            await self._control.request_hold(job, reason=f"requested by owner {self._owner_id} (web)")
+            await self._control.request_hold(job, reason=f"requested by owner {self._owner_id} (bot)")
         except ValueError:
-            raise ConsoleError("任务已经结束或状态已变化，无法暂停。") from None
+            raise BotControlError("任务已结束或状态已变化，无法暂停。") from None
         return await self.job(job_id)
 
     async def resume(self, job_id: str) -> dict[str, Any]:
@@ -209,32 +213,29 @@ class ConsoleService:
         try:
             await self._control.resume(job)
         except ValueError:
-            raise ConsoleError("任务已经结束或状态已变化，无法恢复。") from None
+            raise BotControlError("任务已结束或状态已变化，无法恢复。") from None
         self._schedule(job)
         return await self.job(job_id)
 
     async def probe_archive(self) -> dict[str, Any]:
         if not self._baseline.archive_enabled or self._archive is None:
-            raise ConsoleError("未开启 WebDAV 归档。", status=400)
+            raise BotControlError("未开启 WebDAV 归档。", status=400)
         probe_fn = getattr(self._archive, "probe_health", None)
         if probe_fn is None:
-            raise ConsoleError("当前归档服务不支持连通性自检。", status=501)
+            raise BotControlError("当前归档服务不支持连通性检测。", status=501)
         return dict(await probe_fn(self._baseline.archive_root))
 
     async def retry_archive(self, job_id: str) -> dict[str, Any]:
         job = await self._owned(job_id)
         package = await self._repository.get_archive_package_for_job(job.id)
         if package is None or self._archive is None:
-            raise ConsoleError("这个任务没有网盘备份。")
+            raise BotControlError("该任务没有网盘归档记录。")
         try:
             await self._archive.retry_package(package.id)
         except ArchiveCanonicalCacheUnavailable:
-            raise ConsoleError(
-                "本地缓存文件已被清理，无法重传尚未上传到网盘的媒体。",
-                status=409,
-            ) from None
+            raise BotControlError("本地缓存已被清理，无法重传尚未上传到网盘的媒体。", status=409) from None
         except (KeyError, ValueError):
-            raise ConsoleError("备份状态已变化，请刷新后再试。") from None
+            raise BotControlError("归档状态已变化，请刷新后再试。") from None
         return await self.job(job_id)
 
     async def retry_all(self) -> dict[str, Any]:
@@ -277,7 +278,7 @@ class ConsoleService:
         }
 
     async def pause_queue(self) -> dict[str, Any]:
-        await self._control.pause_queue(reason=f"requested by owner {self._owner_id} (web)")
+        await self._control.pause_queue(reason=f"requested by owner {self._owner_id} (bot)")
         return await self.status()
 
     async def resume_queue(self) -> dict[str, Any]:
@@ -289,10 +290,13 @@ class ConsoleService:
 
     async def clean_cache(self) -> dict[str, Any]:
         if self._cache is None:
-            raise ConsoleError("缓存清理未启用。")
+            raise BotControlError("缓存清理未启用。")
         result = await self._cache.cleanup(force=True)
-        return {"removed_jobs": result.removed_jobs, "removed_bytes": result.removed_bytes,
-                "blocked_by_archive": result.blocked_by_archive}
+        return {
+            "removed_jobs": result.removed_jobs,
+            "removed_bytes": result.removed_bytes,
+            "blocked_by_archive": result.blocked_by_archive,
+        }
 
     # -------------------------------------------------------------- settings
     async def settings(self) -> dict[str, Any]:
@@ -305,9 +309,12 @@ class ConsoleService:
             "style": name,
             "style_policy": policy,
             "styles": [{"key": DEFAULT_STYLE, "label": DEFAULT_LABEL, **self._styles_baseline()}] + [
-                {"key": key, "label": BUILTIN_STYLES[key]["label"],
-                 "cover_mode": BUILTIN_STYLES[key]["cover_mode"],
-                 "forward_caption": BUILTIN_STYLES[key]["forward_caption"]}
+                {
+                    "key": key,
+                    "label": BUILTIN_STYLES[key]["label"],
+                    "cover_mode": BUILTIN_STYLES[key]["cover_mode"],
+                    "forward_caption": BUILTIN_STYLES[key]["forward_caption"],
+                }
                 for key in STYLE_ORDER
             ],
             "spoiler_mode": spoiler.value,
@@ -323,32 +330,37 @@ class ConsoleService:
             elif isinstance(style, str) and style in BUILTIN_STYLES:
                 await self._styles.set_named(self._owner_id, style)
             else:
-                raise ConsoleError("unknown style", status=400)
+                raise BotControlError("未知发布风格", status=400)
         if "spoiler_mode" in payload:
             try:
                 mode = SpoilerMode(str(payload["spoiler_mode"]))
             except ValueError:
-                raise ConsoleError("unknown spoiler mode", status=400) from None
+                raise BotControlError("未知遮罩模式", status=400) from None
             if mode not in SPOILER_MODES:
-                raise ConsoleError("unknown spoiler mode", status=400)
+                raise BotControlError("未知遮罩模式", status=400)
             await self._repository.set_user_spoiler_mode(self._owner_id, mode)
         flags = payload.get("flags")
         if flags is not None:
-            if not isinstance(flags, dict) or any(key not in SETTING_FLAGS or not isinstance(value, bool)
-                                                   for key, value in flags.items()):
-                raise ConsoleError("invalid flags", status=400)
+            if not isinstance(flags, dict) or any(
+                key not in SETTING_FLAGS or not isinstance(value, bool)
+                for key, value in flags.items()
+            ):
+                raise BotControlError("无效设置开关", status=400)
             for key, value in flags.items():
                 await self._flags.set(self._repository, key, "true" if value else "false")
         return await self.settings()
 
     # --------------------------------------------------------------- helpers
     def _styles_baseline(self) -> dict[str, object]:
-        return style_policy(cover_mode=self._baseline.cover_mode, forward_caption=self._baseline.forward_caption)
+        return style_policy(
+            cover_mode=self._baseline.cover_mode,
+            forward_caption=self._baseline.forward_caption,
+        )
 
     async def _owned(self, job_id: str) -> Job:
         job = await self._repository.get(str(job_id))
         if job is None or int(job.owner_id) != self._owner_id:
-            raise ConsoleError("任务不存在", status=404)
+            raise BotControlError("任务不存在", status=404)
         return job
 
     async def _job_summary(self, job: Job, number: int | None, held: bool | None) -> dict[str, Any]:
@@ -368,12 +380,16 @@ class ConsoleService:
             "cancel_requested": bool(control.cancel_requested) and not job.terminal,
             "archive_only": bool(job.policy.get("archive_only")),
             "created_at": job.created_at,
-            "media": {kind: sum(1 for item in job.items if item.kind.value == kind)
-                      for kind in ("video", "photo", "document")},
+            "media": {
+                kind: sum(1 for item in job.items if item.kind.value == kind)
+                for kind in ("video", "photo", "document")
+            },
             "size_bytes": sum(int(item.size_bytes or 0) for item in job.items),
             "title": _job_title(job),
             "error": None if issue is None else {
-                "code": code, "title": issue.title, "explanation": issue.explanation,
+                "code": code,
+                "title": issue.title,
+                "explanation": issue.explanation,
             },
             "retryable": (
                 job.state == JobState.FAILED
@@ -382,8 +398,11 @@ class ConsoleService:
                 and job_recovery_state(job).get("status") != "manual_review"
             ),
             "progress": None if progress is None else {
-                "phase": progress.phase, "current": progress.current, "total": progress.total,
-                "item_index": progress.item_index, "item_total": progress.item_total,
+                "phase": progress.phase,
+                "current": progress.current,
+                "total": progress.total,
+                "item_index": progress.item_index,
+                "item_total": progress.item_total,
             },
             "archive": _archive_summary(job, package),
         }

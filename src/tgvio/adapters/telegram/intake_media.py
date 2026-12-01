@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from tgvio.adapters.telegram.media_classify import classify_message_media, extract_filename
 from tgvio.application.intake import IncomingMedia
 from tgvio.domain.job import MediaKind
 from tgvio.infrastructure.url_security import validate_url_syntax
@@ -10,19 +11,12 @@ class IntakeMediaMixin:
 
     @staticmethod
     def _from_message(message, chat_id: int) -> IncomingMedia | None:
-        if message.photo is not None:
-            kind = MediaKind.PHOTO
-        elif message.video is not None:
-            kind = MediaKind.VIDEO
-        elif getattr(message, "audio", None) is not None or getattr(message, "voice", None) is not None:
-            kind = MediaKind.AUDIO
-        elif message.document is not None:
-            kind = MediaKind.DOCUMENT
-        else:
+        kind = classify_message_media(message)
+        if kind is None:
             return None
 
         file_info = getattr(message, "file", None)
-        original_name = getattr(file_info, "name", None)
+        original_name = extract_filename(message)
         extension = getattr(file_info, "ext", None)
         size = int(getattr(file_info, "size", 0) or 0)
         metadata = {

@@ -8,6 +8,7 @@ from pathlib import Path
 import shutil
 import signal
 
+from tgvio.adapters.telegram.bot_ui import BotUIRouter
 from tgvio.adapters.telegram.discussion_resolver import BotApiDiscussionResolver
 from tgvio.adapters.telegram.intake_runtime import TelethonIntakeRuntime
 from tgvio.adapters.telegram.media_downloader import TelethonMediaDownloader
@@ -38,11 +39,7 @@ from tgvio.application.execution import PublishExecutionEngine
 from tgvio.application.intake import IntakeService
 from tgvio.application.item_recovery import SkippedItemRecoveryService
 from tgvio.application.bulk_retry import BulkRetryService
-from tgvio.application.console import ConsoleBaseline, ConsoleService
-from tgvio.adapters.web.auth import ConsoleSessions
-from tgvio.adapters.web.server import ConsoleServer
-from tgvio.application.pick_previews import PickPreviewService
-from tgvio.infrastructure.video_frame import VideoFrameExtractor
+from tgvio.application.bot_control import BotControlBaseline, BotControlService
 from tgvio.application.job_control import JobControlService
 from tgvio.application.job_runner import JobRunner
 from tgvio.application.media_analyzer import MediaAnalyzer
@@ -318,7 +315,6 @@ async def run(*, check_only: bool = False) -> None:
             settings,
             intake,
             runner,
-            console_url=settings.console_url,
         )
         if source_coordinator is not None:
             source_coordinator.set_hooks(
@@ -394,66 +390,46 @@ async def run(*, check_only: bool = False) -> None:
             ),
             runtime_flags,
         )
-        pick_previews = (
-            PickPreviewService(
-                source_coordinator.thumbnail,
-                cache_root=settings.download_dir,
-                frame_extractor=VideoFrameExtractor(),
-                key_provider=source_coordinator.source_key,
-                concurrency=2,
-                timeout_seconds=settings.preview_timeout_seconds,
-            )
-            if source_coordinator is not None
-            else None
-        )
-        console_server: ConsoleServer | None = None
-        if settings.console_enabled:
-            owner_id = int(settings.allowed_users[0])
-            console_server = ConsoleServer(
-                ConsoleService(
-                    repository,
-                    owner_id=owner_id,
-                    baseline=ConsoleBaseline(
-                        destination=settings.destination,
-                        cover_mode=settings.cover_mode,
-                        forward_caption=settings.forward_caption,
-                        archive_enabled=settings.archive_enabled,
-                        archive_root=settings.archive_remote_root if settings.archive_enabled else "",
-                        download_dir=settings.download_dir,
-                    ),
-                    control=control,
-                    schedule=intake_runtime.schedule,
-                    bulk_retry=BulkRetryService(
-                        repository,
-                        control,
-                        item_recovery=SkippedItemRecoveryService(repository),
-                        archive_operator=archive_runtime if settings.archive_enabled else None,
-                    ),
-                    runtime_flags=runtime_flags,
-                    archive=archive_runtime,
-                    cache=cache_runtime,
-                ),
-                ConsoleSessions(settings.console_secret),
-                host="0.0.0.0",
-                port=settings.console_port,
-                static_dir=Path("/app/console-web"),
-                source=source_coordinator,
-                previews=pick_previews,
-                drafts=intake_runtime,
-                submit_media=lambda media, options: intake_runtime.accept_source_media(
-                    owner_id, media, "网页链接", False, options
-                ),
-                url_enabled=settings.url_enabled,
+        owner_id = int(settings.allowed_users[0])
+        bot_control = BotControlService(
+            repository,
+            owner_id=owner_id,
+            baseline=BotControlBaseline(
+                destination=settings.destination,
+                cover_mode=settings.cover_mode,
+                forward_caption=settings.forward_caption,
                 archive_enabled=settings.archive_enabled,
-            )
+                archive_root=settings.archive_remote_root if settings.archive_enabled else "",
+                download_dir=settings.download_dir,
+            ),
+            control=control,
+            schedule=intake_runtime.schedule,
+            bulk_retry=BulkRetryService(
+                repository,
+                control,
+                item_recovery=SkippedItemRecoveryService(repository),
+                archive_operator=archive_runtime if settings.archive_enabled else None,
+            ),
+            runtime_flags=runtime_flags,
+            archive=archive_runtime,
+            cache=cache_runtime,
+        )
+        bot_ui = BotUIRouter(
+            gateway.client,
+            bot_control,
+            allowed_users=settings.allowed_users,
+            source=source_coordinator,
+            draft_summary=intake_runtime.draft_summary,
+            on_collection_action=intake_runtime.handle_collection_ui_action,
+        )
+        intake_runtime.attach_ui(bot_ui)
         await intake_runtime.configure_menu()
         await intake_runtime.start()
         intake_runtime.register()
+        bot_ui.register()
         if archive_runtime is not None:
             await archive_runtime.start()
         await notification_runtime.start()
-        if console_server is not None:
-            await console_server.start()
         await alert_runtime.start()
         await maintenance_runtime.start()
         recoverable = await repository.list_by_states(
@@ -536,8 +512,6 @@ async def run(*, check_only: bool = False) -> None:
                 for sig in registered_signals:
                     loop.remove_signal_handler(sig)
         finally:
-            if console_server is not None:
-                await console_server.stop()
             await alert_runtime.stop()
             await maintenance_runtime.stop()
             await notification_runtime.stop()

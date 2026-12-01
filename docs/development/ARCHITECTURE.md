@@ -1,42 +1,31 @@
 # 架构与行为边界
 
-## 服务关系
+## 数据流
 
 ```text
-Telegram -> Bot intake -> SQLite Job -> download/analyze
-                                  -> FIFO publish -> effect/receipt
-                                  -> Archive manifest + _COMPLETE
-                                             |
-                                             |
-                                   WebDAV（网盘）-> PPVIO（独立项目，另一个仓库）
+Telegram 转发 / 链接 / 禁转频道挑选（Bot 交互按钮）
+        │
+        ▼
+SQLite Job -> 并发下载 / ffprobe 分析 -> 按序发布到目标频道（可选）
+                                      -> 上传 WebDAV 网盘（clean 直读目录）-> 立即清理本地缓存
 ```
 
-本仓库只有 Bot。播放器是独立项目 PPVIO，与本仓库只通过网盘上的归档包交接；源码不能相互 import。
-
-## Python依赖方向
+## Python 依赖方向
 
 | 层 | 职责 |
 |---|---|
-| domain | 标准库与纯业务模型，不接触网络/存储/UI |
-| application | 用例、状态协调与ports，不导入具体adapter/infrastructure |
-| infrastructure | SQLite、迁移、媒体探测、具体协议能力 |
-| adapters | Telegram/HTTP输入、鉴权、输出，调用应用服务 |
-| main.py | 装配、生命周期，不被业务模块导入 |
+| `domain` | 标准库与纯业务模型，不接触网络/存储/UI |
+| `application` | 用例、状态协调与 `ports`，不导入具体 `adapters`/`infrastructure` |
+| `infrastructure` | SQLite、迁移、媒体探测/转码、URL 安全校验 |
+| `adapters` | Telegram 接入、禁转频道读取、苹果风 Bot 按钮 UI、WebDAV 客户端 |
+| `main.py` | 装配与生命周期，不被业务模块导入 |
 
-自动门禁按release_guard中现有规则执行。infrastructure允许domain/observability。
-改架构规则前先证明需要，不能通过放宽门禁掩盖循环或越层依赖。
+自动门禁按 `scripts/release_guard.py` 执行；Python 生产文件不超过 `1000` 行。
 
-## Bot必须保留的行为
+## 必须保留的核心契约
 
-- Job和副作用以SQLite为真相；下载可并发，发布按接受顺序，claim与状态事务有界。
-- 外部发布先记录计划，返回后记录receipt/effect；partial/uncertain不盲目重发。
-- 归档与发布状态独立，失败缓存受保护；WebDAV PUT后确认远端大小，慢后端重试保留。
-- 讨论组评论回复实际线程根；相册最多10项/组，显式spoiler与视频属性、分卷、封面语义保留。
-- callback不超过64字节，含owner/revision/TTL/single-use保护；危险操作继承现有确认合同。
-- 来源读取只由owner主动选择白名单内容；不恢复旧#tgvio触发词/自动监听。
-- UTC持久化、Asia/Shanghai展示；不可变migration/checksum；损坏库fail closed。
-
-## 模块预算
-
-Python生产文件不超过1000行。
-repository_hygiene.py会检查预算、规范跟踪与当前文档链接；不得增加白名单以容纳新的杂物大文件。
+- Job 与副作用以 SQLite 为真相；下载并发，发布按接受顺序，claim 与状态事务有界。
+- 外部发布先落计划，返回后记录 receipt/effect；partial/uncertain 不盲目重发。
+- 归档与发布状态独立：WebDAV 支持 `clean`（默认清爽直读目录，无 `manifest.json`/`_COMPLETE.json`，保留 `.staging` 原子移动与远端大小校验）及历史 `v1`/`v2` 兼容；上传失败保护缓存，确认提交后立刻清理本地缓存。
+- 禁转频道视频识别统一走 `media_classify.py`，兼容文档伪装视频、多链接/话题链接/范围链接、私密频道实体自动预热与邻近标题恢复。
+- Bot 交互回调 `callback_data` 严格 ≤ `64` 字节，全量鉴权 `allowed_users`，原地编辑不刷屏。

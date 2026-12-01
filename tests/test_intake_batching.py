@@ -130,13 +130,13 @@ class IntakeBatchingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(intake.batches), 1)
         await runtime.stop()
 
-    async def test_forwarded_batch_gets_one_reply_that_points_to_the_console(self) -> None:
+    async def test_forwarded_batch_gets_one_reply_confirming_intake(self) -> None:
         runtime, _intake, client = self._runtime(window_ms=0)
         await runtime._queue_batch(42, 42, [media(30), media(31)])
         await runtime.stop()
         self.assertEqual(len(client.messages), 1)
         self.assertIn("2 个媒体", client.messages[0][1])
-        self.assertIn("https://console.example", client.messages[0][1])
+        self.assertNotIn("https://console.example", client.messages[0][1])
 
     async def test_console_picks_are_silent_and_carry_their_options(self) -> None:
         runtime, intake, client = self._runtime(window_ms=0)

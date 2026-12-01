@@ -1,6 +1,11 @@
 from __future__ import annotations
 
 from tgvio.application.archive_executor_support import *  # noqa: F401,F403
+from tgvio.application.archive_planner import ARCHIVE_LAYOUT_VERSION_CLEAN
+
+
+def is_clean_archive_layout(package: ArchivePackage) -> bool:
+    return package.layout_version == ARCHIVE_LAYOUT_VERSION_CLEAN
 
 
 class ArchiveCommitMixin:
@@ -52,6 +57,8 @@ class ArchiveCommitMixin:
                 raise ArchiveExecutionError(
                     f"archive final object verification failed at index {obj.object_index}"
                 )
+        if is_clean_archive_layout(package):
+            return
         manifest = archive_json_bytes(package.manifest)
         await self._verify_exact_metadata(
             f"{package.remote_path}/manifest.json",
@@ -64,6 +71,16 @@ class ArchiveCommitMixin:
         package: ArchivePackage,
         capabilities: ArchiveCapabilities,
     ) -> bool:
+        if is_clean_archive_layout(package):
+            if not package.objects:
+                return False
+            for obj in package.objects:
+                stat = await self._transport.stat(
+                    f"{package.remote_path}/{obj.remote_relpath}"
+                )
+                if not stat.exists or stat.size_bytes != obj.size_bytes:
+                    return False
+            return True
         marker = archive_json_bytes(archive_complete_marker(package))
         remote = await self._transport.get_bytes(
             f"{package.remote_path}/_COMPLETE.json",

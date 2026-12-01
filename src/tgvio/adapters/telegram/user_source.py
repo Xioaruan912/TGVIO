@@ -27,12 +27,22 @@ from tgvio.domain.ad_filter import (
     normalize_caption,
 )
 from tgvio.domain.job import MediaKind
-from tgvio.domain.telegram_links import TelegramLink, parse_telegram_link
+from tgvio.domain.telegram_links import TelegramLink, extract_telegram_links, parse_telegram_link
 from tgvio.application.intake import IncomingMedia
+from tgvio.adapters.telegram.media_classify import (
+    classify_message_media,
+    extract_dimensions,
+    extract_duration,
+    extract_filename,
+    is_video_message,
+)
 from tgvio.adapters.telegram.media_downloader import TelethonMediaDownloader
 
-_ALBUM_SPAN = 11
-_LIST_WINDOW = 400
+_ALBUM_SPAN = 15
+_LIST_WINDOW = 600
+_VIDEO_SCAN_WINDOW = 1200
+_ADJACENT_CAPTION_MAX_SECONDS = 15.0
+_ADJACENT_CAPTION_MAX_CHARS = 240
 _THUMBNAIL_MAX_BYTES = 1024 * 1024
 _PHOTO_FALLBACK_MAX_BYTES = 2 * 1024 * 1024
 _VIDEO_PARTIAL_MAX_BYTES = 4 * 1024 * 1024
@@ -134,10 +144,41 @@ class UserSourceReader:
         self._allowed_raw = tuple(entry for entry in (allowed_chats or ()) if str(entry).strip())
         self._allowed_ids: set[int] = set()
         self._chat_labels: dict[int, str] = {}
+        self._chat_titles: dict[int, str] = {}
+        self._chat_restricted: dict[int, bool] = {}
+        self._dialogs_warmed: bool = False
         self._log = logging.getLogger("tgvio.telegram.source")
 
     def label_for(self, chat_id: int) -> str:
         return self._chat_labels.get(int(chat_id), str(chat_id))
+
+    def title_for(self, chat_id: int) -> str:
+        return self._chat_titles.get(int(chat_id)) or self.label_for(chat_id)
+
+    def is_restricted(self, chat_id: int) -> bool:
+        return bool(self._chat_restricted.get(int(chat_id), False))
+
+    async def _warm_dialogs_once(self) -> None:
+        if self._dialogs_warmed:
+            return
+        self._dialogs_warmed = True
+        get_dialogs = getattr(self._client, "get_dialogs", None)
+        if callable(get_dialogs):
+            with suppress(Exception):
+                await get_dialogs(limit=500)
+                return
+        iter_dialogs = getattr(self._client, "iter_dialogs", None)
+        if callable(iter_dialogs):
+            with suppress(Exception):
+                async for _dialog in iter_dialogs(limit=500):
+                    pass
+
+    async def _resolve_entity(self, ref: str | int):
+        try:
+            return await self._client.get_entity(ref)
+        except Exception:
+            await self._warm_dialogs_once()
+            return await self._client.get_entity(ref)
 
     def ordered_chats(self) -> list[int]:
         """Whitelist chats in configuration order (best-effort)."""
@@ -161,18 +202,26 @@ class UserSourceReader:
 
         resolved: set[int] = set()
         labels: dict[int, str] = {}
+        titles: dict[int, str] = {}
+        restricted: dict[int, bool] = {}
         for entry in self._allowed_raw:
             try:
-                entity = await self._client.get_entity(entry)
+                lookup: str | int = int(entry) if entry.lstrip("-").isdigit() else entry
+                entity = await self._resolve_entity(lookup)
                 peer_id = int(utils.get_peer_id(entity))
                 resolved.add(peer_id)
                 labels[peer_id] = str(entry)
+                raw_title = getattr(entity, "title", None) or getattr(entity, "first_name", None)
+                titles[peer_id] = str(raw_title or entry)[:80]
+                restricted[peer_id] = bool(getattr(entity, "noforwards", False))
             except Exception as exc:  # noqa: BLE001 - a bad entry must not abort startup
                 self._log.warning(
                     "source whitelist entry could not be resolved: %s", type(exc).__name__
                 )
         self._allowed_ids = resolved
         self._chat_labels = labels
+        self._chat_titles = titles
+        self._chat_restricted = restricted
         return len(resolved)
 
     # ------------------------------------------------------------------ list
@@ -187,15 +236,18 @@ class UserSourceReader:
         released: frozenset[str] | None = None,
         submitted: frozenset[int] | None = None,
         done: frozenset[str] | None = None,
+        videos_only: bool = False,
     ) -> tuple[list[SourceMediaSummary], bool]:
         """Newest-first media groups within ``since``; albums collapse into one entry.
 
-        The whole window is scanned (not just the requested page) so repeated
-        content can be scored without any extra request or download.
+        Scans deeply when ``videos_only=True`` so restricted channels with heavy
+        text/sticker/ad traffic still surface videos cleanly, and recovers titles
+        posted as adjacent pure-text messages (``id ± 1`` within 15s).
         """
 
         page_size = max(1, int(limit))
         start = max(0, int(offset))
+        scan_limit = _VIDEO_SCAN_WINDOW if videos_only else _LIST_WINDOW
         summaries: list[SourceMediaSummary] = []
         position_by_group: dict[int, int] = {}
         file_ids: list[int | None] = []
@@ -203,16 +255,21 @@ class UserSourceReader:
         file_repeat: Counter[int] = Counter()
         fingerprint_repeat: Counter[str] = Counter()
         caption_files: dict[str, set[int]] = {}
+        text_notes: dict[int, tuple[datetime | None, str]] = {}
         try:
             async for message in self._client.iter_messages(
                 int(chat_id),
-                limit=_LIST_WINDOW,
+                limit=scan_limit,
             ):
                 sent_at = getattr(message, "date", None)
                 if since is not None and sent_at is not None and sent_at < since:
                     break
                 item = self._to_media(message)
                 if item is None:
+                    raw_text = str(getattr(message, "message", "") or "").strip()
+                    msg_id = getattr(message, "id", None)
+                    if raw_text and msg_id is not None and len(raw_text) <= _ADJACENT_CAPTION_MAX_CHARS:
+                        text_notes[int(msg_id)] = (sent_at, raw_text.splitlines()[0].strip())
                     continue
                 grouped = item.grouped_id
                 if grouped is not None and grouped in position_by_group:
@@ -239,6 +296,16 @@ class UserSourceReader:
         except Exception as exc:  # noqa: BLE001 - user-facing miss
             self._log.warning("source.list.failed type=%s", type(exc).__name__)
             return ([], False)
+
+        # Recover captions posted in immediately adjacent text-only messages (±1 ID, <=15s)
+        if text_notes:
+            for idx, summary in enumerate(summaries):
+                if summary.caption or not summary.has_video:
+                    continue
+                recovered = self._adjacent_caption(summary.message_id, summary.date, text_notes)
+                if recovered:
+                    summaries[idx] = replace(summary, caption=recovered)
+
         scored = [
             self._score_summary(
                 summary,
@@ -254,9 +321,31 @@ class UserSourceReader:
             )
             for index, summary in enumerate(summaries)
         ]
+        if videos_only:
+            scored = [entry for entry in scored if entry.has_video]
         page = scored[start : start + page_size]
         has_more = len(scored) > start + page_size
         return (page, has_more)
+
+    @staticmethod
+    def _adjacent_caption(
+        message_id: int,
+        sent_at: datetime | None,
+        text_notes: dict[int, tuple[datetime | None, str]],
+    ) -> str:
+        for neighbor_id in (message_id - 1, message_id + 1):
+            note = text_notes.get(neighbor_id)
+            if note is None:
+                continue
+            note_date, note_text = note
+            if sent_at is not None and note_date is not None:
+                try:
+                    if abs((sent_at - note_date).total_seconds()) > _ADJACENT_CAPTION_MAX_SECONDS:
+                        continue
+                except TypeError:
+                    pass
+            return note_text
+        return ""
 
     @staticmethod
     def _file_id(message) -> int | None:
@@ -481,12 +570,7 @@ class UserSourceReader:
 
     @staticmethod
     def _is_video(message) -> bool:
-        if getattr(message, "video", None) is not None:
-            return True
-        document = getattr(message, "document", None)
-        if document is None:
-            return False
-        return str(getattr(document, "mime_type", "") or "").startswith("video")
+        return is_video_message(message)
 
     @staticmethod
     def _usable(path: Path, limit: int) -> bool:
@@ -514,18 +598,34 @@ class UserSourceReader:
         return False
 
     async def resolve_link(self, url: str) -> list[IncomingMedia]:
-        link: TelegramLink | None = parse_telegram_link(url)
-        if link is None:
-            return []
-        try:
-            entity = await self._client.get_entity(link.chat)
-            message = await self._client.get_messages(entity, ids=link.message_id)
-        except Exception as exc:  # noqa: BLE001 - unreadable link is a user-facing miss
-            self._log.warning("source link could not be resolved: %s", type(exc).__name__)
-            return []
-        if message is None:
-            return []
-        return self._to_media_list(await self._expand(message))
+        links = extract_telegram_links(url)
+        if not links:
+            single: TelegramLink | None = parse_telegram_link(url)
+            if single is None:
+                return []
+            links = [single]
+        collected: list[IncomingMedia] = []
+        seen: set[tuple[int, int]] = set()
+        entity_cache: dict[str | int, object] = {}
+        for link in links:
+            try:
+                entity = entity_cache.get(link.chat)
+                if entity is None:
+                    entity = await self._resolve_entity(link.chat)
+                    entity_cache[link.chat] = entity
+                message = await self._client.get_messages(entity, ids=link.message_id)
+            except Exception as exc:  # noqa: BLE001 - unreadable link is a user-facing miss
+                self._log.warning("source link could not be resolved: %s", type(exc).__name__)
+                continue
+            if message is None:
+                continue
+            for item in self._to_media_list(await self._expand(message)):
+                key = (int(item.source_chat_id or 0), int(item.source_message_id or 0))
+                if key in seen:
+                    continue
+                seen.add(key)
+                collected.append(item)
+        return collected
 
     async def _expand(self, message):
         grouped = getattr(message, "grouped_id", None)
@@ -576,7 +676,16 @@ class UserSourceReader:
     @classmethod
     def _merge(cls, summary: SourceMediaSummary, message, item: IncomingMedia) -> SourceMediaSummary:
         kinds = tuple(dict.fromkeys((*summary.kinds, item.kind)))
-        duration = summary.duration_seconds or cls._message_duration(message)
+        added_duration = cls._message_duration(message)
+        if summary.duration_seconds and added_duration:
+            duration: float | None = summary.duration_seconds + added_duration
+        else:
+            duration = summary.duration_seconds or added_duration
+        w, h = cls._message_dimensions(message)
+        width = summary.width or w
+        height = summary.height or h
+        if w and h and summary.width and summary.height and (w * h > summary.width * summary.height):
+            width, height = w, h
         return SourceMediaSummary(
             message_id=summary.message_id,
             kinds=kinds,
@@ -588,35 +697,18 @@ class UserSourceReader:
             video_count=summary.video_count + (1 if item.kind == MediaKind.VIDEO else 0),
             photo_count=summary.photo_count + (1 if item.kind == MediaKind.PHOTO else 0),
             caption=summary.caption or str(item.caption or ""),
-            width=summary.width,
-            height=summary.height,
+            width=width,
+            height=height,
             fingerprint=summary.fingerprint,
         )
 
     @staticmethod
     def _message_dimensions(message) -> tuple[int | None, int | None]:
-        for attribute in ("video", "photo", "document"):
-            media = getattr(message, attribute, None)
-            width = getattr(media, "w", None) or getattr(media, "width", None)
-            height = getattr(media, "h", None) or getattr(media, "height", None)
-            if width and height:
-                try:
-                    return int(width), int(height)
-                except (TypeError, ValueError):
-                    continue
-        return None, None
+        return extract_dimensions(message)
 
     @staticmethod
     def _message_duration(message) -> float | None:
-        for attribute in ("video", "audio", "voice"):
-            media = getattr(message, attribute, None)
-            duration = getattr(media, "duration", None)
-            if duration:
-                try:
-                    return float(duration)
-                except (TypeError, ValueError):
-                    continue
-        return None
+        return extract_duration(message)
 
     def _to_media_list(self, messages) -> list[IncomingMedia]:
         media: list[IncomingMedia] = []
@@ -628,17 +720,8 @@ class UserSourceReader:
 
     @staticmethod
     def _to_media(message) -> IncomingMedia | None:
-        if getattr(message, "photo", None) is not None:
-            kind = MediaKind.PHOTO
-        elif getattr(message, "video", None) is not None:
-            kind = MediaKind.VIDEO
-        elif getattr(message, "audio", None) is not None:
-            kind = MediaKind.AUDIO
-        elif getattr(message, "voice", None) is not None:
-            kind = MediaKind.AUDIO
-        elif getattr(message, "document", None) is not None:
-            kind = MediaKind.DOCUMENT
-        else:
+        kind = classify_message_media(message)
+        if kind is None:
             return None
         file_info = getattr(message, "file", None)
         chat_id = getattr(message, "chat_id", None)
@@ -650,7 +733,7 @@ class UserSourceReader:
             source=f"telegram:{int(chat_id)}:{int(message_id)}",
             caption=str(getattr(message, "message", "") or ""),
             size_bytes=int(getattr(file_info, "size", 0) or 0),
-            name=getattr(file_info, "name", None),
+            name=extract_filename(message),
             spoiler=bool(getattr(getattr(message, "media", None), "spoiler", False)),
             grouped_id=getattr(message, "grouped_id", None),
             source_chat_id=int(chat_id),

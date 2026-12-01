@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from tgvio.application.archive_executor_support import *  # noqa: F401,F403
-from tgvio.application.archive_commit import ArchiveCommitMixin
+from tgvio.application.archive_commit import ArchiveCommitMixin, is_clean_archive_layout
 from tgvio.application.archive_probe import ArchiveProbeMixin
 
 
@@ -82,7 +82,8 @@ class ArchiveExecutor(ArchiveCommitMixin, ArchiveProbeMixin):
 
             if current.state == ArchivePackageState.VERIFYING:
                 await self._verify_final_package(current, capabilities)
-                await self._write_complete_marker(current, capabilities)
+                if not is_clean_archive_layout(current):
+                    await self._write_complete_marker(current, capabilities)
                 committed = await self._repository.update_archive_package_state(
                     current.id,
                     ArchivePackageState.COMMITTED,
@@ -103,7 +104,10 @@ class ArchiveExecutor(ArchiveCommitMixin, ArchiveProbeMixin):
 
             current = await self._enter_uploading(current, capabilities)
             work_root = await self._work_root(current, capabilities)
-            await self._transport.ensure_collection(f"{work_root}/media")
+            if is_clean_archive_layout(current):
+                await self._transport.ensure_collection(work_root)
+            else:
+                await self._transport.ensure_collection(f"{work_root}/media")
             for obj in current.objects:
                 await self._store_object(current, obj, work_root)
 
@@ -113,11 +117,13 @@ class ArchiveExecutor(ArchiveCommitMixin, ArchiveProbeMixin):
                 event_type="archive_verification_started",
                 detail={"commit_mode": capabilities.commit_mode},
             )
-            await self._write_manifest(current, work_root, capabilities)
+            if not is_clean_archive_layout(current):
+                await self._write_manifest(current, work_root, capabilities)
             if capabilities.supports_move and work_root == current.staging_path:
                 await self._transport.move_collection(current.staging_path, current.remote_path)
             await self._verify_final_package(current, capabilities)
-            await self._write_complete_marker(current, capabilities)
+            if not is_clean_archive_layout(current):
+                await self._write_complete_marker(current, capabilities)
             committed = await self._repository.update_archive_package_state(
                 current.id,
                 ArchivePackageState.COMMITTED,
@@ -232,6 +238,15 @@ class ArchiveExecutor(ArchiveCommitMixin, ArchiveProbeMixin):
     ) -> str:
         if not capabilities.supports_move:
             return package.remote_path
+        if is_clean_archive_layout(package):
+            if package.objects:
+                first = package.objects[0]
+                final_probe = await self._transport.stat(
+                    f"{package.remote_path}/{first.remote_relpath}"
+                )
+                if final_probe.exists:
+                    return package.remote_path
+            return package.staging_path
         final_manifest = await self._transport.stat(f"{package.remote_path}/manifest.json")
         return package.remote_path if final_manifest.exists else package.staging_path
 
