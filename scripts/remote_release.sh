@@ -463,6 +463,13 @@ deploy_release() {
   [[ "$(json_value "$final_postflight" safe_to_deploy)" == true ]] || die "final production report is not safe"
   write_manifest deployed "$final_postflight"
 
+  stage=prune-old-releases
+  python3 "$source_dir/scripts/prune_releases.py" \
+    --app-root "$APP_ROOT" \
+    --release-root "$RELEASE_ROOT" \
+    --keep "${TGVIO_KEEP_RELEASES:-3}" \
+    --apply || true
+
   stage=complete
   python3 - "$evidence_dir/release-manifest.json" <<'PY'
 import json
@@ -646,7 +653,17 @@ case ${1:-} in
     shift
     rollback_check "$@"
     ;;
+  prune)
+    shift
+    keep_arg=${1:-3}
+    script_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+    python3 "$script_dir/prune_releases.py" \
+      --app-root "$APP_ROOT" \
+      --release-root "$RELEASE_ROOT" \
+      --keep "$keep_arg" \
+      --apply
+    ;;
   *)
-    die "usage: remote_release.sh deploy ... | rollback RELEASE_ID [--restore-db] | rollback-check RELEASE_ID"
+    die "usage: remote_release.sh deploy ... | rollback RELEASE_ID [--restore-db] | rollback-check RELEASE_ID | prune [KEEP]"
     ;;
 esac

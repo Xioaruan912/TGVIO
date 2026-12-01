@@ -202,7 +202,7 @@ class BotUIRouter:
                 Button.inline("⚙️ 风格与设置", b"ui:cf"),
             ],
             [
-                Button.inline("🎵 抖音去水印", b"ui:dy:help"),
+                Button.inline("🎬 抖音/多平台直下", b"ui:dy:help"),
                 Button.inline("↻ 刷新状态", b"ui:home"),
             ],
         ]

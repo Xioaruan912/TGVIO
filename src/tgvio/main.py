@@ -8,10 +8,12 @@ from pathlib import Path
 import shutil
 import signal
 
+from tgvio.adapters.direct_media_resolver import DirectMediaResolver
 from tgvio.adapters.douyin_resolver import DouyinResolver
 from tgvio.adapters.telegram.bot_ui import BotUIRouter
 from tgvio.adapters.telegram.bot_ui_douyin import BotDouyinUI
 from tgvio.adapters.telegram.live_progress import LiveJobTracker
+from tgvio.adapters.telegram.uploads import BoundedTelegramUploader
 from tgvio.adapters.telegram.discussion_resolver import BotApiDiscussionResolver
 from tgvio.adapters.telegram.intake_runtime import TelethonIntakeRuntime
 from tgvio.adapters.telegram.media_downloader import TelethonMediaDownloader
@@ -420,10 +422,23 @@ async def run(*, check_only: bool = False) -> None:
             archive=archive_runtime,
             cache=cache_runtime,
         )
+        direct_resolver = DirectMediaResolver(
+            douyin_resolver,
+            private_network_policy=settings.url_private_network_policy,
+            cookies_file=settings.ytdlp_cookies_file,
+        )
+        direct_uploader = BoundedTelegramUploader(
+            gateway.client,
+            per_file_workers=max(4, int(settings.telegram_upload_workers)),
+            global_workers=max(4, int(settings.telegram_upload_global_workers)),
+            part_size_kb=int(settings.telegram_part_size_kb),
+        )
         bot_douyin = BotDouyinUI(
             gateway.client,
-            douyin_resolver,
+            direct_resolver,
             temp_root=settings.download_dir,
+            uploader=direct_uploader,
+            transformer=FFmpegMediaTransformer(),
         )
         live_tracker = LiveJobTracker(gateway.client, bot_control)
         bot_ui = BotUIRouter(

@@ -1,15 +1,20 @@
-"""Apple-inspired Telegram Bot UI for watermark-free Douyin analysis & direct download.
+"""Apple-inspired Telegram Bot UI for watermark-free multi-platform direct download.
 
-Users simply paste any Douyin share copy or link directly in chat (or tap
-"🎵 抖音去水印" from the Control Center). The card renders structured metadata
-in-place and sends the watermark-free video/images directly back to the user,
-purging temporary server files immediately after Telegram confirms send.
-Douyin items never post to channels and never upload to WebDAV.
+Users simply paste any share copy or link from Douyin, Xiaohongshu, Bilibili,
+X/Twitter, TikTok, Instagram, YouTube, or Kuaishou directly in chat (or tap
+"🎬 抖音/多平台直下" from the Control Center). The card renders structured
+metadata in-place, accelerates large video returns with concurrent MTProto part
+uploads + live percentage/speed progress, and purges all temporary server files
+immediately after Telegram confirms delivery.
+
+Direct-media items NEVER post to channels and NEVER upload to WebDAV.
 """
 
 from __future__ import annotations
 
+import asyncio
 import logging
+import mimetypes
 from pathlib import Path
 import secrets
 import shutil
@@ -19,15 +24,21 @@ from typing import Any
 from telethon import Button
 from telethon.tl import types
 
-from tgvio.adapters.douyin_resolver import DouyinResolveError, DouyinResolver
+from tgvio.adapters.douyin_resolver import DouyinResolveError
 from tgvio.adapters.telegram.bot_ui_pick import fmt_bytes, fmt_duration
 from tgvio.adapters.telegram.live_progress import SpeedEstimator, ThrottledStatusEditor
-from tgvio.adapters.telegram.uploads import _accepts_progress_callback
+from tgvio.adapters.telegram.uploads import BoundedTelegramUploader, _accepts_progress_callback
+from tgvio.domain.direct_media import (
+    DirectMediaAnalysis,
+    PLATFORM_LABELS,
+    detect_direct_media_url,
+)
 from tgvio.domain.douyin import DouyinAnalysis
 from tgvio.domain.progress import format_progress_bar, format_transfer_line, progress_percent
 
 _CACHE_TTL_SECONDS = 1800.0
 _CACHE_MAX_ENTRIES = 40
+_CONCURRENT_UPLOAD_MIN_BYTES = 512 * 1024
 
 
 def _fmt_count(value: int | None) -> str:
@@ -38,23 +49,35 @@ def _fmt_count(value: int | None) -> str:
     return str(value)
 
 
+def _platform_label(analysis: DouyinAnalysis | DirectMediaAnalysis) -> str:
+    return str(getattr(analysis, "platform_label", "🎵 抖音") or "🎵 抖音")
+
+
+def _platform_key(analysis: DouyinAnalysis | DirectMediaAnalysis) -> str:
+    return str(getattr(analysis, "platform", "douyin") or "douyin")
+
+
 class BotDouyinUI:
-    """In-Bot Douyin watermark-free analyzer and direct-to-user sender."""
+    """In-Bot watermark-free analyzer and accelerated direct-to-user sender."""
 
     def __init__(
         self,
         client,
-        resolver: DouyinResolver,
+        resolver,
         *,
         temp_root: Path,
+        uploader: BoundedTelegramUploader | None = None,
+        transformer=None,
     ) -> None:
         self._client = client
         self._resolver = resolver
         self._temp_root = Path(temp_root)
-        self._entries: dict[str, tuple[float, DouyinAnalysis]] = {}
+        self._uploader = uploader
+        self._transformer = transformer
+        self._entries: dict[str, tuple[float, DouyinAnalysis | DirectMediaAnalysis]] = {}
         self._log = logging.getLogger("tgvio.telegram.douyin_ui")
 
-    def _put(self, analysis: DouyinAnalysis) -> str:
+    def _put(self, analysis: DouyinAnalysis | DirectMediaAnalysis) -> str:
         now = time.monotonic()
         expired = [k for k, (ts, _v) in self._entries.items() if now - ts > _CACHE_TTL_SECONDS]
         for k in expired:
@@ -66,7 +89,7 @@ class BotDouyinUI:
         self._entries[token] = (now, analysis)
         return token
 
-    def _get(self, token: str) -> DouyinAnalysis | None:
+    def _get(self, token: str) -> DouyinAnalysis | DirectMediaAnalysis | None:
         entry = self._entries.get(token)
         if entry is None:
             return None
@@ -78,26 +101,34 @@ class BotDouyinUI:
 
     def render_guide(self) -> tuple[str, list[list[Any]]]:
         return (
-            "**🎵 抖音视频分析与去水印**\n"
+            "**🎬 抖音与多平台无水印直下**\n"
             "──────────────────\n"
-            "直接把抖音 App 复制的**分享文案**或**视频/图文链接**发到聊天里即可（无需任何指令）。\n\n"
-            "支持：\n"
-            "• `v.douyin.com/...` 短链与整段分享文案\n"
-            "• `douyin.com/video/...` 与 `note/...` 图文作品\n"
-            "• 解析后直接把**无水印原片/原图发回给你下载**，发完立刻清空服务器临时缓存（不发频道、不存网盘）。",
+            "直接把 App 复制的**分享文案**或**视频/图文链接**发到聊天里即可（无需任何指令）。\n\n"
+            "已支持平台：\n"
+            "• 🎵 **抖音**（视频 + 图文无水印原片）\n"
+            "• 📕 **小红书**（视频 + 图文无水印原图）\n"
+            "• 📺 **B站** · 𝕏 **X / Twitter** · 🎬 **TikTok**\n"
+            "• 📸 **Instagram** · ▶️ **YouTube** · ⚡ **快手**\n\n"
+            "特性：大视频自动启用**多线程并发加速回传** + 实时百分比进度；发完立刻清空服务器临时缓存（不发频道、不存网盘）。",
             [[Button.inline("‹ 返回控制台", b"ui:home")]],
         )
 
     def render_card(
         self,
         token: str,
-        analysis: DouyinAnalysis,
+        analysis: DouyinAnalysis | DirectMediaAnalysis,
         *,
         status_note: str = "✅ 无水印原片已就绪",
     ) -> tuple[str, list[list[Any]]]:
         title = " ".join((analysis.title or "无标题作品").split())[:120]
+        label = _platform_label(analysis)
+        header = (
+            "**🎵 抖音无水印解析**"
+            if _platform_key(analysis) == "douyin"
+            else f"**{label} 无水印解析**"
+        )
         lines = [
-            "**🎵 抖音无水印解析**",
+            header,
             "──────────────────",
             f"**标题**：{title}",
         ]
@@ -121,21 +152,29 @@ class BotDouyinUI:
             lines.append(f"**互动**：{stats}")
         lines.append(f"**状态**：{status_note}")
 
+        second_row: list[Any] = []
+        if analysis.video_url or analysis.image_urls:
+            second_row.append(Button.inline("🔗 无水印直链", f"ui:dy:lnk:{token}".encode()))
+        second_row.append(Button.inline("✕ 关闭", f"ui:dy:cls:{token}".encode()))
+
         buttons: list[list[Any]] = [
             [Button.inline("⬇️ 发给我下载（无水印）", f"ui:dy:dl:{token}".encode())],
-            [
-                Button.inline("🔗 无水印直链", f"ui:dy:lnk:{token}".encode()),
-                Button.inline("✕ 关闭", f"ui:dy:cls:{token}".encode()),
-            ],
+            second_row,
         ]
         return ("\n".join(lines), buttons)
 
-    async def analyze_and_reply(self, chat_id: int, text: str) -> DouyinAnalysis | None:
-        """Analyze a pasted Douyin share link and post the interactive card."""
+    async def analyze_and_reply(
+        self,
+        chat_id: int,
+        text: str,
+    ) -> DouyinAnalysis | DirectMediaAnalysis | None:
+        """Analyze a pasted share link and post the interactive download card."""
 
+        detected = detect_direct_media_url(text)
+        platform_hint = PLATFORM_LABELS.get(detected[0], "视频") if detected else "抖音"
         progress = await self._client.send_message(
             chat_id,
-            "🔍 正在解析抖音无水印作品…",
+            f"🔍 正在解析 {platform_hint} 无水印作品…",
             link_preview=False,
         )
         try:
@@ -144,8 +183,8 @@ class BotDouyinUI:
             await self._edit_or_send(chat_id, progress, f"⚠️ {exc}", None)
             return None
         except Exception as exc:  # noqa: BLE001
-            self._log.warning("douyin.analyze.failed type=%s", type(exc).__name__)
-            await self._edit_or_send(chat_id, progress, "⚠️ 抖音链接解析失败，请稍后重试。", None)
+            self._log.warning("direct_media.analyze.failed type=%s", type(exc).__name__)
+            await self._edit_or_send(chat_id, progress, "⚠️ 链接解析失败，请稍后重试。", None)
             return None
 
         token = self._put(analysis)
@@ -169,24 +208,31 @@ class BotDouyinUI:
         token = parts[1] if len(parts) >= 2 else ""
         if action == "cls":
             self._entries.pop(token, None)
-            return ("已关闭", ("已关闭抖音解析卡片。", [[Button.inline("⌂ 返回控制台", b"ui:home")]]))
+            return ("已关闭", ("已关闭视频解析卡片。", [[Button.inline("⌂ 返回控制台", b"ui:home")]]))
         analysis = self._get(token)
         if analysis is None:
-            return ("解析已过期，请重新发送抖音链接", None)
+            return ("解析已过期，请重新发送链接", None)
 
         if action == "card":
             return ("", self.render_card(token, analysis))
         if action == "lnk":
+            label = _platform_label(analysis)
             if analysis.kind == "images":
                 link_lines = "\n".join(
                     f"{i}. `{u}`" for i, u in enumerate(analysis.image_urls[:8], start=1)
                 )
-                body = f"**🔗 抖音无水印原图直链**\n──────────────────\n{link_lines}"
-            else:
+                body = f"**🔗 {label} 无水印原图直链**\n──────────────────\n{link_lines}"
+            elif analysis.video_url:
                 body = (
-                    "**🔗 抖音无水印直链**\n──────────────────\n"
+                    f"**🔗 {label} 无水印直链**\n──────────────────\n"
                     f"`{analysis.video_url}`\n\n"
                     "提示：直链具有时效性，建议直接点「发给我下载」保存到本地。"
+                )
+            else:
+                body = (
+                    f"**🔗 {label} 作品链接**\n──────────────────\n"
+                    f"`{analysis.source_url}`\n\n"
+                    "该视频需要音视频混流合并，请直接点「发给我下载」。"
                 )
             return (
                 "已展示直链",
@@ -198,10 +244,11 @@ class BotDouyinUI:
                 lambda text, btns: event.edit(text, buttons=btns, link_preview=False),
                 min_interval=1.8,
             )
+            label = _platform_label(analysis)
             init_text, init_btns = self.render_card(
                 token,
                 analysis,
-                status_note="⬇️ **正在连接抖音服务器下载无水印原片…**",
+                status_note=f"⬇️ **正在连接 {label} 拉取无水印原片…**",
             )
             await editor.flush(init_text, init_btns)
             try:
@@ -212,7 +259,7 @@ class BotDouyinUI:
                 return ("", self.render_card(token, analysis, status_note=err_note))
             except Exception as exc:  # noqa: BLE001
                 await editor.wait()
-                self._log.warning("douyin.send_user.failed type=%s", type(exc).__name__)
+                self._log.warning("direct_media.send_user.failed type=%s", type(exc).__name__)
                 err_note = f"⚠️ 发送失败（{type(exc).__name__}），请稍后重试"
                 return ("", self.render_card(token, analysis, status_note=err_note))
             await editor.wait()
@@ -224,11 +271,12 @@ class BotDouyinUI:
         self,
         chat_id: int,
         token: str,
-        analysis: DouyinAnalysis,
+        analysis: DouyinAnalysis | DirectMediaAnalysis,
         *,
         editor: ThrottledStatusEditor | None = None,
     ) -> None:
-        tmp_dir = self._temp_root / f"douyin-send-{token}-{secrets.token_hex(2)}"
+        prefix = _platform_key(analysis)
+        tmp_dir = self._temp_root / f"{prefix}-send-{token}-{secrets.token_hex(2)}"
         tmp_dir.mkdir(parents=True, exist_ok=True)
         speed = SpeedEstimator()
         can_upload_progress = _accepts_progress_callback(self._client.send_file)
@@ -284,27 +332,52 @@ class BotDouyinUI:
                 progress_callback=on_video_dl,
             )
             file_size = path.stat().st_size if path.is_file() else (expected_size or 0)
+            use_concurrent = self._uploader is not None and file_size > _CONCURRENT_UPLOAD_MIN_BYTES
+            upload_verb = "并发加速回传中" if use_concurrent else "上传回传给你"
             if editor is not None:
-                up_start = format_transfer_line("⬆️", "上传回传给你", 0, file_size)
+                up_start = format_transfer_line("⬆️", upload_verb, 0, file_size)
                 t_up, b_up = self.render_card(token, analysis, status_note=up_start)
                 await editor.flush(t_up, b_up)
 
             def on_video_up(current: int, total: int | None) -> None:
                 tot = total or file_size
                 spd = speed.update("dy:up", current)
-                note = format_transfer_line("⬆️", "上传回传给你", current, tot, speed_bps=spd)
+                note = format_transfer_line("⬆️", upload_verb, current, tot, speed_bps=spd)
                 _push_note(note, force=(bool(tot) and current >= tot))
 
-            attributes = []
-            if analysis.width and analysis.height:
+            width = analysis.width
+            height = analysis.height
+            duration = analysis.duration_seconds
+            if (not width or not height or not duration) and path.is_file():
+                probed = await self._probe_video_meta(path)
+                width = width or probed[0]
+                height = height or probed[1]
+                duration = duration or probed[2]
+
+            attributes: list[Any] = []
+            if width and height:
                 attributes.append(
                     types.DocumentAttributeVideo(
-                        duration=int(round(analysis.duration_seconds or 0)),
-                        w=int(analysis.width),
-                        h=int(analysis.height),
+                        duration=int(round(duration or 0)),
+                        w=int(width),
+                        h=int(height),
                         supports_streaming=True,
                     )
                 )
+
+            if use_concurrent:
+                sent = await self._send_video_concurrent(
+                    chat_id,
+                    path,
+                    tmp_dir,
+                    caption=caption,
+                    attributes=attributes,
+                    duration=duration,
+                    progress_callback=on_video_up if editor is not None else None,
+                )
+                if sent:
+                    return
+
             send_kwargs: dict[str, Any] = {
                 "caption": caption,
                 "supports_streaming": True,
@@ -316,15 +389,101 @@ class BotDouyinUI:
         finally:
             shutil.rmtree(tmp_dir, ignore_errors=True)
 
+    async def _send_video_concurrent(
+        self,
+        chat_id: int,
+        path: Path,
+        tmp_dir: Path,
+        *,
+        caption: str,
+        attributes: list[Any],
+        duration: float | None,
+        progress_callback,
+    ) -> bool:
+        assert self._uploader is not None
+        try:
+            uploaded = await self._uploader.upload(
+                path,
+                progress_callback=progress_callback,
+            )
+            uploaded_thumb = None
+            if self._transformer is not None:
+                try:
+                    thumb_path = await self._transformer.make_video_thumbnail(
+                        path,
+                        tmp_dir,
+                        item_index=0,
+                        duration_seconds=duration,
+                    )
+                    if thumb_path is not None and thumb_path.is_file():
+                        uploaded_thumb = await self._client.upload_file(str(thumb_path))
+                except Exception:  # noqa: BLE001 - thumbnail is purely visual polish
+                    uploaded_thumb = None
+
+            doc_attrs = list(attributes)
+            doc_attrs.append(types.DocumentAttributeFilename(file_name=path.name))
+            mime_type = mimetypes.guess_type(str(path))[0] or "video/mp4"
+            media = types.InputMediaUploadedDocument(
+                file=uploaded,
+                mime_type=mime_type,
+                attributes=doc_attrs,
+                thumb=uploaded_thumb,
+            )
+            await self._client.send_file(chat_id, media, caption=caption)
+            return True
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - safe fallback to Telethon direct send
+            self._log.warning(
+                "direct_media.concurrent_upload_fallback type=%s",
+                type(exc).__name__,
+            )
+            return False
+
     @staticmethod
-    def _delivery_caption(analysis: DouyinAnalysis) -> str:
+    async def _probe_video_meta(path: Path) -> tuple[int | None, int | None, float | None]:
+        """Best-effort ffprobe metadata fill for yt-dlp outputs missing dimensions."""
+
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                "ffprobe",
+                "-v",
+                "error",
+                "-select_streams",
+                "v:0",
+                "-show_entries",
+                "stream=width,height:format=duration",
+                "-of",
+                "json",
+                str(path),
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+            stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=8.0)
+            if proc.returncode != 0 or not stdout:
+                return (None, None, None)
+            import json
+
+            data = json.loads(stdout.decode("utf-8", errors="ignore"))
+            streams = data.get("streams") or []
+            fmt = data.get("format") or {}
+            w = int(streams[0]["width"]) if streams and streams[0].get("width") else None
+            h = int(streams[0]["height"]) if streams and streams[0].get("height") else None
+            dur = float(fmt["duration"]) if fmt.get("duration") else None
+            return (w, h, dur)
+        except Exception:  # noqa: BLE001
+            return (None, None, None)
+
+    @staticmethod
+    def _delivery_caption(analysis: DouyinAnalysis | DirectMediaAnalysis) -> str:
         parts = []
         if analysis.title:
             parts.append(analysis.title[:800])
+        label = _platform_label(analysis)
         if analysis.author:
-            parts.append(f"@{analysis.author} · 无水印原片")
+            parts.append(f"@{analysis.author} · {label}无水印原片")
         else:
-            parts.append("抖音无水印原片")
+            parts.append(f"{label}无水印原片")
         return "\n".join(parts)
 
     async def _edit_or_send(self, chat_id: int, message, text: str, buttons) -> None:
