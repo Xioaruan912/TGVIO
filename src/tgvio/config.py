@@ -57,6 +57,45 @@ def load_dotenv(path: str | Path = ".env") -> None:
             os.environ[key] = value.strip()
 
 
+def _openlist_settings(
+    archive_url: str,
+    archive_user: str,
+    archive_password: str,
+    archive_remote_root: str,
+) -> dict[str, str]:
+    raw_url = os.getenv("TGVIO_OPENLIST_URL", "").strip().rstrip("/")
+    if not raw_url and archive_url:
+        parsed = urllib.parse.urlsplit(archive_url)
+        if parsed.scheme in {"http", "https"} and parsed.netloc:
+            path = (parsed.path or "").rstrip("/")
+            if path.lower().endswith("/dav"):
+                path = path[:-4]
+            raw_url = f"{parsed.scheme}://{parsed.netloc}{path}".rstrip("/")
+    user = os.getenv("TGVIO_OPENLIST_USER", "").strip() or archive_user
+    password = os.getenv("TGVIO_OPENLIST_PASSWORD", "").strip() or archive_password
+    root_parts = [part for part in (archive_remote_root or "").strip("/").split("/") if part]
+    mount_prefix = f"/{root_parts[0]}" if root_parts else "/115"
+
+    def _norm_path(raw: str, default_sub: str) -> str:
+        val = (raw or "").strip()
+        if not val:
+            return f"{mount_prefix}/{default_sub}"
+        cleaned = "/" + val.strip("/")
+        if len(cleaned.strip("/").split("/")) == 1 and mount_prefix != cleaned:
+            return f"{mount_prefix}{cleaned}"
+        return cleaned
+
+    cinema_raw = os.getenv("TGVIO_OPENLIST_CINEMA_PATH", "").strip()
+    adult_raw = os.getenv("TGVIO_OPENLIST_ADULT_PATH", "").strip()
+    return {
+        "openlist_url": raw_url,
+        "openlist_user": user,
+        "openlist_password": password,
+        "openlist_cinema_path": _norm_path(cinema_raw, "影视库"),
+        "openlist_adult_path": _norm_path(adult_raw, "Yello/长视频"),
+    }
+
+
 @dataclass(frozen=True)
 class Settings:
     environment: str
@@ -118,7 +157,7 @@ class Settings:
     archive_url: str
     archive_remote_root: str
     archive_user: str
-    archive_password: str
+    archive_password: str = field(repr=False)
     archive_profile_id: str
     archive_policy: str
     archive_poll_seconds: int
@@ -138,6 +177,16 @@ class Settings:
     console_port: int = 8792
     console_secret: str = field(default="", repr=False)
     console_url: str = ""
+    # PPEEopenlist (115List) REST API integration (auto-derived from WebDAV when omitted).
+    openlist_url: str = ""
+    openlist_user: str = ""
+    openlist_password: str = field(default="", repr=False)
+    openlist_cinema_path: str = "/115/影视库"
+    openlist_adult_path: str = "/115/Yello/长视频"
+
+    @property
+    def openlist_enabled(self) -> bool:
+        return bool(self.openlist_url and self.openlist_user and self.openlist_password)
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -422,6 +471,7 @@ class Settings:
             vps_app_dir=os.getenv("VPS_APP_DIR", "/root/TGVIO").strip() or "/root/TGVIO",
             github_repo=os.getenv("GITHUB_REPO", "").strip(),
             github_branch=os.getenv("GITHUB_BRANCH", "main").strip() or "main",
+            **_openlist_settings(archive_url, archive_user, archive_password, archive_remote_root),
         )
 
     def safe_summary(self) -> dict[str, object]:
@@ -478,6 +528,9 @@ class Settings:
             "archive_verify_attempts": self.archive_verify_attempts,
             "archive_verify_interval_seconds": self.archive_verify_interval_seconds,
             "archive_layout": self.archive_layout,
+            "openlist_enabled": self.openlist_enabled,
+            "openlist_cinema_path": self.openlist_cinema_path,
+            "openlist_adult_path": self.openlist_adult_path,
             "vps_host_configured": bool(self.vps_host),
             "vps_ssh_key_configured": bool(str(self.vps_ssh_key)),
             "github_repo_configured": bool(self.github_repo),

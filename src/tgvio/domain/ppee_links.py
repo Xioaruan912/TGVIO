@@ -1,0 +1,371 @@
+"""Pure parsers for PPEEopenlist (115List) cloud links: 115 shares & magnets.
+
+Mirrors the proven parsing & classification rules of 115List:
+- ``server/handles/tgvio_share115.go`` (115 share codes & access passwords)
+- ``tgvio-web/src/lib/magnets.ts`` (magnet extraction, tags, size, ranking)
+- ``internal/tgvio/adult.go`` (JAV/FC2 code & adult tag recognition)
+
+Standard library only — zero network I/O, deterministic, and offline testable.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import re
+from urllib.parse import parse_qs, unquote_plus, urlsplit
+
+_SHARE_URL_RE = re.compile(
+    r"(https?://(?:115(?:cdn)?\.com|anxia\.com)/s/([a-z0-9]+)([^\s<>\"'，。！？、）】\]]*)?)",
+    re.IGNORECASE,
+)
+_SHARE_PASS_RE = re.compile(
+    r"(?:password=|pwd=|提取码|访问码|密码)[\s:：=]*([a-z0-9]{4})\b",
+    re.IGNORECASE,
+)
+_SHARE_TAIL_RE = re.compile(r"^[#?]([a-zA-Z0-9]{4})(?:[^a-zA-Z0-9]|$)")
+
+_MAGNET_RE = re.compile(
+    r"magnet:\?[^\s\"'<>]*xt=urn:btih:([a-z0-9]{32,40})[^\s\"'<>]*",
+    re.IGNORECASE,
+)
+_SIZE_RE = re.compile(
+    r"(\d+(?:\.\d+)?)\s*(?:([TGM])i?B?|(K)i?B)(?![a-z])",
+    re.IGNORECASE,
+)
+
+# Video quality & Chinese edition tags (matching 115List magnets.ts)
+_SUBS_RE = re.compile(
+    r"中字|中文字幕|简中|繁中|简繁|繁简|简体|繁體|繁体|中英|中日|中韩|内封|内嵌|外挂字幕|官中|\bchs\b|\bcht\b|\bzh[-_.]?(?:cn|tw|hans|hant)\b|\bgb\b|\bbig5\b",
+    re.IGNORECASE,
+)
+_BILINGUAL_RE = re.compile(r"双语|雙語|中英|中日|中韩|双字", re.IGNORECASE)
+_MANDARIN_RE = re.compile(r"国语|國語|普通话|国配|國配|\bmandarin\b", re.IGNORECASE)
+_CANTONESE_RE = re.compile(r"粤语|粵語|国粤|國粵|\bcantonese\b", re.IGNORECASE)
+_COLLECTION_RE = re.compile(
+    r"合集|\bE[Pp]?\d{1,3}\s*[-~]\s*E?[Pp]?\d{1,3}\b|全\s*[\d一二三四五六七八九十两]+\s*[集话話季期]|[\d一二三四五六七八九十两]+\s*季全|全集|\bcomplete\b|\bS\d{1,2}\s*[-~至到]\s*S?\d{1,2}\b",
+    re.IGNORECASE,
+)
+_SINGLE_EP_RE = re.compile(r"\bS\d{1,2}\s*E\d{1,4}\b(?!\s*[-~]\s*E?\d)|第\s*\d+\s*[集话話](?!\s*[-~])", re.IGNORECASE)
+
+# Adult JAV / FC2 / uncensored recognition (matching 115List internal/tgvio/adult.go)
+_FC2_CODE_RE = re.compile(r"\bFC2[-_\s]*(?:PPV[-_\s]*)?(\d{5,8})\b", re.IGNORECASE)
+_CODE_NOISE_RE = re.compile(
+    r"(?:https?://)?(?:[\w-]+\.)+(?:com|net|org|cc|me|tv|xyz|top|vip|la|io|pw|info)@?",
+    re.IGNORECASE,
+)
+_STD_ADULT_CODE_RE = re.compile(
+    r"(?:^|[^a-z0-9])(?:\d{1,2})?(\d{3}[a-z]{2,5}|[a-z]{2,6})-(\d{3,5})(?:uc|ch|[cu])?(?:[^a-z0-9]|$)",
+    re.IGNORECASE,
+)
+_NON_ADULT_PREFIXES = frozenset(
+    {
+        "h264", "h265", "x264", "x265", "hevc", "avc", "aac", "dts", "ac3",
+        "web", "hd", "fhd", "uhd", "hdr", "sdr", "dv", "iso", "mp4", "mkv",
+        "avi", "wmv", "bd", "dvd", "cd", "ep", "sp", "ova", "oad", "vol",
+        "part", "disc", "season", "year", "utf", "sha", "md5", "tcp", "udp",
+        "http", "https", "av1", "vp9", "mpeg", "flac", "opus", "pcm", "ddp",
+        "atmos", "truehd", "remux", "bluray", "bdrip", "webrip", "webdl",
+        "hdtv", "nf", "amzn", "dsnp", "hmax", "atvp", "baha", "bglobal",
+    }
+)
+_ADULT_TAG_UNCENS_RE = re.compile(r"(?:无码|無碼|uncensored|[-_.\s\[]u(?:[-_.\s\]]|$))", re.IGNORECASE)
+_ADULT_TAG_CRACK_RE = re.compile(r"(?:破解|流出|leak|[-_.\s\[]uc(?:[-_.\s\]]|$))", re.IGNORECASE)
+_ADULT_TAG_VR_RE = re.compile(r"(?:\bvr\b|\b8k\b)", re.IGNORECASE)
+_ADULT_SUB_SUFFIX_RE = re.compile(r"(?:[-_.\s\[]c(?:h)?(?:[-_.\s\]]|$))", re.IGNORECASE)
+_ADULT_KEYWORDS_RE = re.compile(
+    r"(?:无码|無碼|破解版|无码破解|步兵|骑兵|中出|素人|人妻|痴女|巨乳|一本道|加勒比|麻豆|糖心|果冻传媒|91制片|"
+    r"uncensored|jav\b|fc2|heyzo|caribbeancom|1pondo|tokyo[-_\s]?hot|pondo|pacopacomama|10musume|onlyfans|pornhub|xvideos|sukebei)",
+    re.IGNORECASE,
+)
+_UNSAFE_FOLDER_RE = re.compile(r'[\\/:*?"<>|\x00-\x1f\x7f]+')
+
+
+@dataclass(frozen=True, slots=True)
+class Share115Link:
+    """One parsed 115 share link with optional access password."""
+
+    code: str
+    password: str
+    url: str
+    raw_hint: str = ""
+
+    @property
+    def canonical_url(self) -> str:
+        base = f"https://115cdn.com/s/{self.code}"
+        return f"{base}?password={self.password}" if self.password else base
+
+
+@dataclass(frozen=True, slots=True)
+class ParsedMagnet:
+    """One parsed magnet link with title, size, quality tags, and adult classification."""
+
+    url: str
+    info_hash: str
+    title: str
+    size_bytes: int | None
+    tags: tuple[str, ...]
+    adult_code: str
+    is_adult: bool
+    score: int
+
+
+def parse_size_bytes(text: str | None) -> int | None:
+    match = _SIZE_RE.search(text or "")
+    if not match:
+        return None
+    unit = (match.group(2) or match.group(3) or "").upper()
+    mult = {"T": 1 << 40, "G": 1 << 30, "M": 1 << 20, "K": 1 << 10}.get(unit)
+    if not mult:
+        return None
+    try:
+        return int(round(float(match.group(1)) * mult))
+    except ValueError:
+        return None
+
+
+def parse_115_share_links(text: str | None) -> list[Share115Link]:
+    """Extract all 115 share links and their access codes from pasted text."""
+
+    raw = (text or "").strip()
+    if not raw:
+        return []
+    matches = list(_SHARE_URL_RE.finditer(raw))
+    if not matches:
+        return []
+    seen: set[str] = set()
+    results: list[Share115Link] = []
+    for idx, match in enumerate(matches):
+        code = match.group(2)
+        if code.lower() in seen:
+            continue
+        seen.add(code.lower())
+        full_url = match.group(1).rstrip(".,;:!?)]}>\"'")
+        tail = match.group(3) or ""
+        # Bound password lookahead to the slice before the next share link to avoid cross-talk
+        next_start = matches[idx + 1].start() if idx + 1 < len(matches) else len(raw)
+        segment = raw[match.start() : min(next_start, match.end() + 120)]
+        password = ""
+        pm = _SHARE_PASS_RE.search(full_url) or _SHARE_PASS_RE.search(segment)
+        if pm:
+            password = pm.group(1).lower()
+        else:
+            tm = _SHARE_TAIL_RE.search(tail)
+            if tm:
+                password = tm.group(1).lower()
+        # Extract surrounding text on the same line or preceding line as title hint
+        line_start = raw.rfind("\n", 0, match.start()) + 1
+        hint = raw[line_start : match.start()].strip(" ：:|-–—")
+        if not hint and line_start > 1:
+            prev_start = raw.rfind("\n", 0, line_start - 1) + 1
+            prev_line = raw[prev_start : line_start - 1].strip()
+            if not _SHARE_URL_RE.search(prev_line):
+                hint = prev_line[:120]
+        results.append(
+            Share115Link(
+                code=code,
+                password=password,
+                url=full_url,
+                raw_hint=hint[:120],
+            )
+        )
+    return results
+
+
+def parse_adult_code(text: str | None) -> tuple[str, tuple[str, ...]]:
+    """Detect a JAV/FC2 code and adult release tags using 115List's rules."""
+
+    raw = (text or "").strip()
+    if not raw:
+        return ("", ())
+    cleaned = _CODE_NOISE_RE.sub(" ", raw)
+    code = ""
+    fc2 = _FC2_CODE_RE.search(cleaned)
+    if fc2:
+        code = f"FC2-PPV-{fc2.group(1)}"
+    else:
+        for match in _STD_ADULT_CODE_RE.finditer(cleaned):
+            prefix = match.group(1).lower()
+            digits = match.group(2)
+            if prefix in _NON_ADULT_PREFIXES:
+                continue
+            # Avoid matching calendar years like 2024-012 / 1998-001
+            if prefix.isdigit():
+                continue
+            if len(digits) == 4 and digits.startswith(("19", "20")) and len(prefix) <= 2:
+                continue
+            code = f"{prefix.upper()}-{digits}"
+            break
+
+    tags: list[str] = []
+    if _SUBS_RE.search(raw) or (code and _ADULT_SUB_SUFFIX_RE.search(cleaned)):
+        tags.append("中字")
+    if _ADULT_TAG_CRACK_RE.search(raw):
+        tags.append("破解")
+    if _ADULT_TAG_UNCENS_RE.search(raw):
+        tags.append("无码")
+    if re.search(r"\b4k\b|2160p|\buhd\b", raw, re.IGNORECASE):
+        tags.append("4K")
+    if _ADULT_TAG_VR_RE.search(raw):
+        tags.append("VR")
+    return (code, tuple(dict.fromkeys(tags)))
+
+
+def is_adult_content(text: str | None) -> bool:
+    """Return True if title/filename/copy strongly indicates adult video content."""
+
+    if not text:
+        return False
+    code, _tags = parse_adult_code(text)
+    if code:
+        return True
+    return bool(_ADULT_KEYWORDS_RE.search(text))
+
+
+def _describe_tags_and_score(title: str, extra: str, *, is_adult: bool) -> tuple[tuple[str, ...], int]:
+    combined = f"{title} {extra}"
+    tags: list[str] = []
+    has_sub = bool(_SUBS_RE.search(combined)) or (is_adult and bool(_ADULT_SUB_SUFFIX_RE.search(title)))
+    if has_sub:
+        tags.append("中字")
+    if _BILINGUAL_RE.search(combined):
+        tags.append("双语")
+    if _MANDARIN_RE.search(combined):
+        tags.append("国语")
+    if _CANTONESE_RE.search(combined):
+        tags.append("粤语")
+
+    height = 0
+    if re.search(r"2160p|\b4k\b|\buhd\b", combined, re.IGNORECASE):
+        height = 2160
+        tags.append("4K")
+    elif re.search(r"1080[pi]|\bfhd\b", combined, re.IGNORECASE):
+        height = 1080
+        tags.append("1080P")
+    elif re.search(r"720p", combined, re.IGNORECASE):
+        height = 720
+        tags.append("720P")
+
+    if is_adult:
+        if _ADULT_TAG_CRACK_RE.search(combined):
+            tags.append("破解")
+        if _ADULT_TAG_UNCENS_RE.search(combined):
+            tags.append("无码")
+        if _ADULT_TAG_VR_RE.search(combined):
+            tags.append("VR")
+    else:
+        if re.search(r"\bhdr(?:10\+?)?\b", combined, re.IGNORECASE):
+            tags.append("HDR")
+        if re.search(r"\bdv\b|dolby\s*vision|杜比视界", combined, re.IGNORECASE):
+            tags.append("杜比视界")
+        if re.search(r"remux", combined, re.IGNORECASE):
+            tags.append("REMUX")
+        elif re.search(r"blu-?ray|蓝光|\bbd(?:rip)?\b", combined, re.IGNORECASE):
+            tags.append("蓝光")
+        if not _SINGLE_EP_RE.search(combined) and _COLLECTION_RE.search(combined):
+            tags.append("合集")
+
+    score = 0
+    if has_sub:
+        score += 100
+    if "破解" in tags or "无码" in tags:
+        score += 25
+    if "双语" in tags:
+        score += 10
+    if "国语" in tags or "粤语" in tags:
+        score += 20
+    score += 30 if height == 2160 else (25 if height == 1080 else (10 if height == 720 else 0))
+    if "REMUX" in tags or "蓝光" in tags:
+        score += 5
+    if "合集" in tags:
+        score += 8
+    return (tuple(dict.fromkeys(tags)), score)
+
+
+def parse_magnets(text: str | None) -> list[ParsedMagnet]:
+    """Extract, classify, deduplicate, and rank all magnet links in pasted text."""
+
+    raw = (text or "").strip()
+    if not raw:
+        return []
+    seen: dict[str, ParsedMagnet] = {}
+    for match in _MAGNET_RE.finditer(raw):
+        url = match.group(0).rstrip(".,;:!?)]}>\"'")
+        info_hash = match.group(1).lower()
+        if info_hash in seen:
+            continue
+        start = match.start()
+        line_start = raw.rfind("\n", 0, start) + 1
+        before = raw[line_start:start].strip()
+        if not before and line_start > 1:
+            prev_start = raw.rfind("\n", 0, line_start - 1) + 1
+            prev_line = raw[prev_start : line_start - 1].strip()
+            if not _MAGNET_RE.search(prev_line):
+                before = prev_line
+        before = before.rstrip("：:|-–— \t")
+        after_end = raw.find("\n", match.end())
+        after = raw[match.end() : (len(raw) if after_end == -1 else after_end)].strip()
+
+        query_part = url.split("?", 1)[1] if "?" in url else ""
+        params = parse_qs(query_part)
+        dn = unquote_plus((params.get("dn") or [""])[0]).strip()
+        title = (dn or before or info_hash).replace("\n", " ")
+        title = re.sub(r"\s+", " ", title).strip()[:200]
+        extra = f"{before} {after}".strip()
+
+        xl_raw = (params.get("xl") or [""])[0]
+        size_bytes: int | None = None
+        if xl_raw.isdigit() and int(xl_raw) > 0:
+            size_bytes = int(xl_raw)
+        else:
+            size_bytes = parse_size_bytes(extra) or parse_size_bytes(title)
+
+        code, _adult_tags = parse_adult_code(f"{title} {extra}")
+        adult = bool(code) or is_adult_content(f"{title} {extra}")
+        tags, score = _describe_tags_and_score(title, extra, is_adult=adult)
+        seen[info_hash] = ParsedMagnet(
+            url=url,
+            info_hash=info_hash,
+            title=title,
+            size_bytes=size_bytes,
+            tags=tags,
+            adult_code=code,
+            is_adult=adult,
+            score=score,
+        )
+    ranked = sorted(
+        seen.values(),
+        key=lambda item: (-item.score, item.size_bytes if item.size_bytes is not None else 1 << 62),
+    )
+    return ranked
+
+
+def recommend_target_library(texts: list[str] | tuple[str, ...]) -> str:
+    """Recommend ``'adult'`` (Yello/长视频) or ``'cinema'`` (影视库)."""
+
+    joined = "\n".join(str(t or "") for t in texts)
+    return "adult" if is_adult_content(joined) else "cinema"
+
+
+def suggest_cinema_folder(title: str | None) -> str:
+    """Clean a title into a safe 115 folder name for PPEEopenlist auto-organize."""
+
+    raw = (title or "").strip()
+    if not raw:
+        return ""
+    cleaned = _CODE_NOISE_RE.sub(" ", raw)
+    cleaned = _UNSAFE_FOLDER_RE.sub(" ", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip(" ._-")
+    if len(cleaned) > 80:
+        cleaned = cleaned[:80].strip(" ._-")
+    if not cleaned or cleaned in {".", ".."}:
+        return ""
+    # Do not create a folder named purely after a 40-char info hash
+    if re.fullmatch(r"[0-9a-f]{32,40}", cleaned, re.IGNORECASE):
+        return ""
+    return cleaned
+
+
+def has_ppee_cloud_links(text: str | None) -> bool:
+    """Return True if ``text`` contains any 115 share link or magnet link."""
+
+    return bool(parse_115_share_links(text) or parse_magnets(text))

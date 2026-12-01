@@ -37,6 +37,7 @@ from tgvio.domain.direct_media import is_direct_media_text
 from tgvio.domain.douyin import is_douyin_text
 from tgvio.domain.intake import SpoilerMode
 from tgvio.domain.job import Job
+from tgvio.domain.ppee_links import has_ppee_cloud_links
 from tgvio.domain.telegram_links import is_telegram_link
 from tgvio.observability import log_event
 
@@ -104,15 +105,15 @@ class TelethonIntakeRuntime(IntakeMediaMixin, IntakeManualMixin):
             await self._client(functions.bots.SetBotCommandsRequest(
                 scope=types.BotCommandScopeDefault(), lang_code="",
                 commands=[
-                    types.BotCommand(command="start", description="打开控制台与底部快捷栏"),
-                    types.BotCommand(command="pick", description="挑选禁转频道与来源视频"),
+                    types.BotCommand(command="start", description="打开 PPEEopenlist 助手控制台与快捷栏"),
+                    types.BotCommand(command="115", description="PPEEopenlist 115 助手（分享秒存、磁力离线、空间状态）"),
+                    types.BotCommand(command="find", description="站内找资源（PanSou 115 + BT 搜片并一键入影视库）"),
+                    types.BotCommand(command="pick", description="挑选禁转频道短视频 → 归档 Yello/短视频"),
                     types.BotCommand(command="dl", description="抖音/小红书/B站/X/TikTok/YT 无水印直下"),
-                    types.BotCommand(command="douyin", description="抖音与多平台无水印解析直下（也可直接发链接）"),
-                    types.BotCommand(command="begin", description="开始手动收集媒体与链接（重启不丢）"),
+                    types.BotCommand(command="douyin", description="抖音与多平台无水印解析直下（直接发链接即可）"),
+                    types.BotCommand(command="begin", description="开始手动收集短视频与链接（重启不丢）"),
                     types.BotCommand(command="end", description="结束收集并发布+存网盘（加 archive 仅存网盘）"),
                     types.BotCommand(command="end_archive", description="结束收集并仅归档到网盘（不发频道）"),
-                    types.BotCommand(command="undo", description="撤回上一条暂存的媒体或文字"),
-                    types.BotCommand(command="cancel", description="取消当前收集并清空暂存"),
                     types.BotCommand(command="jobs", description="查看任务队列与一键重试"),
                     types.BotCommand(command="status", description="查看当前收集与队列状态"),
                 ],
@@ -227,6 +228,19 @@ class TelethonIntakeRuntime(IntakeMediaMixin, IntakeManualMixin):
                     await self._ui.send_picker(chat_id, sender_id)
                 else:
                     await self._safe_send(chat_id, "频道挑选功能尚未就绪。")
+            elif cmd == "/115":
+                if self._ui is None:
+                    await self._safe_send(chat_id, "PPEEopenlist 115 助手尚未就绪。")
+                elif has_ppee_cloud_links(raw_text):
+                    await self._ui.handle_cloud_links(chat_id, raw_text)
+                else:
+                    await self._ui.send_openlist_hub(chat_id)
+            elif cmd == "/find":
+                if self._ui is None:
+                    await self._safe_send(chat_id, "PPEEopenlist 站内找资源尚未就绪。")
+                else:
+                    query = raw_text[len(parts[0]) :].strip()
+                    await self._ui.search_openlist(chat_id, query)
             elif cmd in {"/douyin", "/dl"}:
                 if self._ui is None:
                     await self._safe_send(chat_id, "视频无水印解析功能尚未就绪。")
@@ -255,9 +269,10 @@ class TelethonIntakeRuntime(IntakeMediaMixin, IntakeManualMixin):
             raise events.StopPropagation
 
         if raw_text and self._ui is not None and getattr(event.message, "media", None) is None:
-            reply = await self._ui.handle_pending_text(raw_text)
+            reply = await self._ui.handle_pending_text(raw_text, chat_id=chat_id)
             if reply is not None:
-                await self._safe_send(chat_id, reply)
+                if reply:
+                    await self._safe_send(chat_id, reply)
                 raise events.StopPropagation
 
         key = (chat_id, sender_id)
@@ -296,6 +311,9 @@ class TelethonIntakeRuntime(IntakeMediaMixin, IntakeManualMixin):
             else:
                 await self._accept_and_schedule(chat_id, sender_id, media, status_message=probing_msg)
             return
+        if self._ui is not None and raw_text and has_ppee_cloud_links(raw_text):
+            if await self._ui.handle_cloud_links(chat_id, raw_text):
+                return
         if self._ui is not None and raw_text and (
             is_douyin_text(raw_text) or (collection is None and is_direct_media_text(raw_text))
         ):

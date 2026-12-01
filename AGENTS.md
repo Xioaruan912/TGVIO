@@ -82,3 +82,4 @@
 - `2026-12-01`：按用户要求收紧抖音去水印流程（`R2-89`）：移除抖音入队频道与 WebDAV 路径及对应按钮，仅保留解析无水印原片/原图直接回传给用户下载、展示无水印直链与回传后立即清空临时缓存。
 - `2026-12-01`：上线全机器人统一实时进度系统（`R2-90`）：打通 Telegram 频道上传与 WebDAV 归档字节级进度回传（`application/transfer_progress.py`）、新建防限流实时进度卡（`adapters/telegram/live_progress.py`），覆盖 `/end`、频道直链、`/pick` 挑选、重试与抖音无水印下载/回传，以及主控台/队列/详情页的实时进度条与速率展示。
 - `2026-12-01`：完成四项结构与体验升级（`R2-91`）：拆分 `intake_runtime.py` 手动收集逻辑至 `intake_manual.py`；为抖音与多平台直下接入 `BoundedTelegramUploader` 并发分片加速回传；扩展小红书/B站/X/TikTok/IG/YouTube/快手无水印直下（`domain/direct_media.py`、`adapters/direct_media_resolver.py`，不发频道不存网盘）；新增发版后旧镜像与旧发布包自动清理（`scripts/prune_releases.py`）。
+- `2026-12-01`：转型升级为 PPEEopenlist（115List）专属 Telegram 配套助手（`R2-92`）：新增 115 分享链接解析/挑文件选季云端秒存与磁力/成人番号磁力智能分类离线（`domain/ppee_links.py`、`adapters/openlist_client.py`、`bot_ui_openlist.py`），自动适配 `影视库`（`/115/影视库` + TMDB 自动整理）、`Yello/长视频`（`/115/Yello/长视频` + 10008 一键清记录重试）与 `Yello/短视频` 三大路径，并集成 115 空间状态与站内 PanSou/BT 找资源（`/115`、`/find`）。

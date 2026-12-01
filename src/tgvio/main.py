@@ -10,8 +10,10 @@ import signal
 
 from tgvio.adapters.direct_media_resolver import DirectMediaResolver
 from tgvio.adapters.douyin_resolver import DouyinResolver
+from tgvio.adapters.openlist_client import PPEEOpenListClient
 from tgvio.adapters.telegram.bot_ui import BotUIRouter
 from tgvio.adapters.telegram.bot_ui_douyin import BotDouyinUI
+from tgvio.adapters.telegram.bot_ui_openlist import BotOpenListUI
 from tgvio.adapters.telegram.live_progress import LiveJobTracker
 from tgvio.adapters.telegram.uploads import BoundedTelegramUploader
 from tgvio.adapters.telegram.discussion_resolver import BotApiDiscussionResolver
@@ -440,6 +442,17 @@ async def run(*, check_only: bool = False) -> None:
             uploader=direct_uploader,
             transformer=FFmpegMediaTransformer(),
         )
+        bot_openlist = None
+        if settings.openlist_enabled:
+            openlist_client = PPEEOpenListClient(
+                settings.openlist_url,
+                settings.openlist_user,
+                settings.openlist_password,
+                cinema_path=settings.openlist_cinema_path,
+                adult_path=settings.openlist_adult_path,
+                shorts_path=settings.archive_remote_root or "/115/Yello/短视频",
+            )
+            bot_openlist = BotOpenListUI(gateway.client, openlist_client)
         live_tracker = LiveJobTracker(gateway.client, bot_control)
         bot_ui = BotUIRouter(
             gateway.client,
@@ -447,6 +460,7 @@ async def run(*, check_only: bool = False) -> None:
             allowed_users=settings.allowed_users,
             source=source_coordinator,
             douyin=bot_douyin,
+            openlist=bot_openlist,
             live_tracker=live_tracker,
             draft_summary=intake_runtime.draft_summary,
             on_collection_action=intake_runtime.handle_collection_ui_action,

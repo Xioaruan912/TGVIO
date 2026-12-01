@@ -14,6 +14,7 @@ from telethon import Button, events
 from telethon.errors import MessageNotModifiedError
 
 from tgvio.adapters.telegram.bot_ui_douyin import BotDouyinUI
+from tgvio.adapters.telegram.bot_ui_openlist import BotOpenListUI
 from tgvio.adapters.telegram.bot_ui_pick import BotPickUI, fmt_bytes, fmt_duration
 from tgvio.adapters.telegram.live_progress import LiveJobTracker, compact_job_status
 from tgvio.adapters.telegram.source_runtime import SourceCoordinator
@@ -79,6 +80,7 @@ class BotUIRouter:
         allowed_users: tuple[int, ...],
         source: SourceCoordinator | None = None,
         douyin: BotDouyinUI | None = None,
+        openlist: BotOpenListUI | None = None,
         live_tracker: LiveJobTracker | None = None,
         draft_summary: Callable[[int, int], tuple[bool, int, int]] | None = None,
         on_collection_action: Callable[[int, int, str], Awaitable[str]] | None = None,
@@ -88,6 +90,7 @@ class BotUIRouter:
         self._allowed = {int(uid) for uid in allowed_users}
         self._source = source
         self._douyin = douyin
+        self._openlist = openlist
         self._live_tracker = live_tracker
         self._draft_summary = draft_summary
         self._on_collection_action = on_collection_action
@@ -99,8 +102,38 @@ class BotUIRouter:
         return self._douyin
 
     @property
+    def openlist(self) -> BotOpenListUI | None:
+        return self._openlist
+
+    @property
     def live_tracker(self) -> LiveJobTracker | None:
         return self._live_tracker
+
+    async def send_openlist_hub(self, chat_id: int) -> None:
+        if self._openlist is None:
+            await self._client.send_message(
+                chat_id,
+                "PPEEopenlist 接口未配置（请在 .env 配置 TGVIO_OPENLIST_URL 或 WebDAV 凭据）。",
+                link_preview=False,
+            )
+            return
+        await self._openlist.send_hub(chat_id)
+
+    async def handle_cloud_links(self, chat_id: int, text: str) -> bool:
+        if self._openlist is None:
+            await self._client.send_message(
+                chat_id,
+                "⚠️ 检测到 115 分享或磁力链接，但尚未连接 PPEEopenlist 接口（请检查 WebDAV/OpenList 配置）。",
+                link_preview=False,
+            )
+            return True
+        return await self._openlist.handle_cloud_links(chat_id, text)
+
+    async def search_openlist(self, chat_id: int, query: str) -> None:
+        if self._openlist is None:
+            await self._client.send_message(chat_id, "PPEEopenlist 站内找资源未启用。", link_preview=False)
+            return
+        await self._openlist.search_and_reply(chat_id, query)
 
     async def send_douyin_guide(self, chat_id: int) -> None:
         if self._douyin is None:
@@ -121,8 +154,13 @@ class BotUIRouter:
     def _authorized(self, sender_id: int | None) -> bool:
         return sender_id is not None and int(sender_id) in self._allowed
 
-    async def handle_pending_text(self, text: str) -> str | None:
-        return await self._pick.handle_pending_text(text)
+    async def handle_pending_text(self, text: str, *, chat_id: int = 0) -> str | None:
+        reply = await self._pick.handle_pending_text(text)
+        if reply is not None:
+            return reply
+        if self._openlist is not None and chat_id and await self._openlist.handle_pending_text(chat_id, text):
+            return ""
+        return None
 
     # ------------------------------------------------------------ entry cards
     async def send_home(self, chat_id: int, sender_id: int, *, with_keyboard: bool = True) -> None:
@@ -160,10 +198,13 @@ class BotUIRouter:
         free_text = fmt_bytes(status.get("disk_free_bytes")) if status.get("disk_free_bytes") else "未知"
 
         queue_label = "⏸ 已暂停" if status["queue_paused"] else (f"● 运行中（{running}）" if running else "● 空闲就绪")
+        title_line = "**PPEEopenlist 助手 · 控制台**" if self._openlist is not None else "**TGVIO 控制台**"
         lines = [
-            "**TGVIO 控制台**",
+            title_line,
             f"队列：{queue_label} · 已完成 {succeeded}" + (f" · ⚠️ 异常 {failed}" if failed else ""),
         ]
+        if self._openlist is not None:
+            lines.append(await self._openlist.quick_status_line())
         for active_item in (status.get("active_jobs") or [])[:2]:
             no = active_item.get("number") or "?"
             lines.append(f"进度：`#{no}` {compact_job_status(active_item)}")
@@ -188,24 +229,34 @@ class BotUIRouter:
 
         jobs_badge = f" ({failed}异常)" if failed else (f" ({running})" if running else "")
         jobs_entry = b"ui:jb:failed:0" if failed else b"ui:jb:running:0"
-        buttons: list[list[Any]] = [
+        buttons: list[list[Any]] = []
+        if self._openlist is not None:
+            buttons.append(
+                [
+                    Button.inline("☁️ 115 分享 / 磁力入库", b"ui:ol:home"),
+                    Button.inline("🔍 站内找资源", b"ui:ol:f:ask"),
+                ]
+            )
+        buttons.extend(
             [
-                Button.inline("🔒 禁转与频道挑选", b"ui:pk"),
-                Button.inline("✅ 结束收集" if collecting else "📥 开始收集", b"ui:col:toggle"),
-            ],
-            [
-                Button.inline(f"📋 任务队列{jobs_badge}", jobs_entry),
-                Button.inline("👤 来源账号与频道", b"ui:src"),
-            ],
-            [
-                Button.inline("☁️ 网盘与缓存", b"ui:st"),
-                Button.inline("⚙️ 风格与设置", b"ui:cf"),
-            ],
-            [
-                Button.inline("🎬 抖音/多平台直下", b"ui:dy:help"),
-                Button.inline("↻ 刷新状态", b"ui:home"),
-            ],
-        ]
+                [
+                    Button.inline("🔒 禁转与频道挑选", b"ui:pk"),
+                    Button.inline("✅ 结束收集" if collecting else "📥 开始收集", b"ui:col:toggle"),
+                ],
+                [
+                    Button.inline(f"📋 任务队列{jobs_badge}", jobs_entry),
+                    Button.inline("👤 来源账号与频道", b"ui:src"),
+                ],
+                [
+                    Button.inline("☁️ 网盘与缓存", b"ui:st"),
+                    Button.inline("⚙️ 风格与设置", b"ui:cf"),
+                ],
+                [
+                    Button.inline("🎬 抖音/多平台直下", b"ui:dy:help"),
+                    Button.inline("↻ 刷新状态", b"ui:home"),
+                ],
+            ]
+        )
         return ("\n".join(lines), buttons)
 
     async def render_jobs(self, filter_key: str = "running", page: int = 0) -> tuple[str, list[list[Any]]]:
@@ -456,6 +507,13 @@ class BotUIRouter:
                 else:
                     already_answered = len(parts) > 2 and parts[2] == "dl"
                     toast, view = await self._douyin.handle_action(chat_id, sender_id, parts[2:], event)
+            elif section == "ol":
+                if self._openlist is None:
+                    toast = "PPEEopenlist 未配置"
+                else:
+                    toast, view, already_answered = await self._openlist.handle_action(
+                        chat_id, sender_id, parts[2:], event
+                    )
             elif section == "pk":
                 pk_sub = parts[2] if len(parts) > 2 else ""
                 if pk_sub in {"o", "p", "ref", "go"}:
