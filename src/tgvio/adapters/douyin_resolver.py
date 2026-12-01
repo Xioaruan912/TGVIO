@@ -25,7 +25,6 @@ from tgvio.domain.douyin import (
     parse_router_data,
     strip_watermark_url,
 )
-from tgvio.domain.job import MediaItem
 
 _MOBILE_UA = (
     "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) "
@@ -282,58 +281,3 @@ class DouyinResolver:
                 if attempt < 3:
                     await asyncio.sleep(1.5 * attempt)
         raise DouyinResolveError(f"下载抖音无水印媒体失败：{type(last_error).__name__ if last_error else 'unknown'}")
-
-
-class DouyinMediaDownloader:
-    """``MediaDownloader`` route for durable TGVIO Jobs submitted from Douyin analysis."""
-
-    def __init__(self, resolver: DouyinResolver) -> None:
-        self._resolver = resolver
-
-    async def download(
-        self,
-        item: MediaItem,
-        target_dir: Path,
-        progress_callback: TransferProgressCallback | None = None,
-    ) -> MediaItem:
-        meta = dict(item.metadata)
-        source_url = str(meta.get("douyin_source_url") or "")
-        image_index = meta.get("douyin_image_index")
-        if not source_url and item.source.startswith("douyin:"):
-            parts = item.source.split(":")
-            if len(parts) >= 2 and parts[1].isdigit():
-                source_url = f"https://www.douyin.com/video/{parts[1]}"
-        # Always re-analyze fresh if needed so short-lived Douyin CDN tokens never expire on retries!
-        analysis = await self._resolver.analyze(source_url)
-        target_dir.mkdir(parents=True, exist_ok=True)
-        if image_index is not None and analysis.image_urls:
-            idx = int(image_index)
-            if not 0 <= idx < len(analysis.image_urls):
-                raise DouyinResolveError("抖音图集图片索引越界")
-            dest = target_dir / f"douyin_{analysis.aweme_id}_{idx + 1:02d}.jpg"
-            await self._resolver._stream_to_file(
-                analysis.image_urls[idx], dest, max_bytes=30 * 1024 * 1024, progress_callback=progress_callback
-            )
-            path = dest
-        else:
-            path = await self._resolver.download_video(
-                analysis, target_dir, progress_callback=progress_callback
-            )
-        meta.update(
-            {
-                "download_complete": True,
-                "download_reused_local": False,
-                "douyin_aweme_id": analysis.aweme_id,
-                "douyin_author": analysis.author,
-            }
-        )
-        return replace(
-            item,
-            local_path=str(path),
-            name=path.name,
-            size_bytes=path.stat().st_size,
-            width=analysis.width or item.width,
-            height=analysis.height or item.height,
-            duration_seconds=analysis.duration_seconds or item.duration_seconds,
-            metadata=meta,
-        )

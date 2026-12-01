@@ -1,10 +1,10 @@
-"""Apple-inspired Telegram Bot UI for watermark-free Douyin video analysis & download.
+"""Apple-inspired Telegram Bot UI for watermark-free Douyin analysis & direct download.
 
 Users simply paste any Douyin share copy or link directly in chat (or tap
 "🎵 抖音去水印" from the Control Center). The card renders structured metadata
-in-place and offers one-tap watermark-free download directly back to Telegram
-chat (purging the temporary file immediately after send) as well as one-tap
-submission into TGVIO's Channel + WebDAV archive pipeline.
+in-place and sends the watermark-free video/images directly back to the user,
+purging temporary server files immediately after Telegram confirms send.
+Douyin items never post to channels and never upload to WebDAV.
 """
 
 from __future__ import annotations
@@ -14,21 +14,17 @@ from pathlib import Path
 import secrets
 import shutil
 import time
-from typing import Any, Awaitable, Callable
+from typing import Any
 
 from telethon import Button
 from telethon.tl import types
 
 from tgvio.adapters.douyin_resolver import DouyinResolveError, DouyinResolver
 from tgvio.adapters.telegram.bot_ui_pick import fmt_bytes, fmt_duration
-from tgvio.application.intake import IncomingMedia
 from tgvio.domain.douyin import DouyinAnalysis
-from tgvio.domain.job import MediaKind
 
 _CACHE_TTL_SECONDS = 1800.0
 _CACHE_MAX_ENTRIES = 40
-
-EnqueueDouyinFn = Callable[[int, int, list[IncomingMedia], str, bool], Awaitable[tuple[int, int]]]
 
 
 def _fmt_count(value: int | None) -> str:
@@ -39,52 +35,8 @@ def _fmt_count(value: int | None) -> str:
     return str(value)
 
 
-def analysis_to_incoming_media(analysis: DouyinAnalysis) -> list[IncomingMedia]:
-    """Convert one ``DouyinAnalysis`` into durable ``IncomingMedia`` items."""
-
-    caption_parts = []
-    if analysis.title:
-        caption_parts.append(analysis.title)
-    if analysis.author:
-        caption_parts.append(f"@{analysis.author}")
-    caption = "\n".join(caption_parts).strip()
-
-    if analysis.kind == "images" and analysis.image_urls:
-        return [
-            IncomingMedia(
-                kind=MediaKind.PHOTO,
-                source=f"douyin:{analysis.aweme_id}:img:{idx}",
-                caption=caption if idx == 0 else "",
-                name=f"douyin_{analysis.aweme_id}_{idx + 1:02d}.jpg",
-                metadata={
-                    "source_type": "douyin",
-                    "douyin_aweme_id": analysis.aweme_id,
-                    "douyin_source_url": analysis.source_url,
-                    "douyin_image_index": idx,
-                    "douyin_author": analysis.author,
-                },
-            )
-            for idx, _url in enumerate(analysis.image_urls[:20])
-        ]
-    return [
-        IncomingMedia(
-            kind=MediaKind.VIDEO,
-            source=f"douyin:{analysis.aweme_id}",
-            caption=caption,
-            size_bytes=int(analysis.size_bytes or 0),
-            name=analysis.safe_filename(),
-            metadata={
-                "source_type": "douyin",
-                "douyin_aweme_id": analysis.aweme_id,
-                "douyin_source_url": analysis.source_url,
-                "douyin_author": analysis.author,
-            },
-        )
-    ]
-
-
 class BotDouyinUI:
-    """In-Bot Douyin watermark-free analyzer, direct sender, and queue bridge."""
+    """In-Bot Douyin watermark-free analyzer and direct-to-user sender."""
 
     def __init__(
         self,
@@ -92,14 +44,10 @@ class BotDouyinUI:
         resolver: DouyinResolver,
         *,
         temp_root: Path,
-        archive_enabled: bool = True,
-        on_enqueue: EnqueueDouyinFn | None = None,
     ) -> None:
         self._client = client
         self._resolver = resolver
         self._temp_root = Path(temp_root)
-        self._archive_enabled = bool(archive_enabled)
-        self._on_enqueue = on_enqueue
         self._entries: dict[str, tuple[float, DouyinAnalysis]] = {}
         self._log = logging.getLogger("tgvio.telegram.douyin_ui")
 
@@ -133,7 +81,7 @@ class BotDouyinUI:
             "支持：\n"
             "• `v.douyin.com/...` 短链与整段分享文案\n"
             "• `douyin.com/video/...` 与 `note/...` 图文作品\n"
-            "• 解析后可**直接发回无水印原片给你下载**，或一键转存到**频道 + WebDAV 网盘**，传完立刻清空服务器缓存。",
+            "• 解析后直接把**无水印原片/原图发回给你下载**，发完立刻清空服务器临时缓存（不发频道、不存网盘）。",
             [[Button.inline("‹ 返回控制台", b"ui:home")]],
         )
 
@@ -172,24 +120,11 @@ class BotDouyinUI:
 
         buttons: list[list[Any]] = [
             [Button.inline("⬇️ 发给我下载（无水印）", f"ui:dy:dl:{token}".encode())],
-        ]
-        if self._on_enqueue is not None:
-            row: list[Any] = []
-            if self._archive_enabled:
-                row.append(Button.inline("☁️ 仅存网盘", f"ui:dy:arc:{token}".encode()))
-            row.append(
-                Button.inline(
-                    "📤 发频道+网盘" if self._archive_enabled else "📤 发到频道",
-                    f"ui:dy:pub:{token}".encode(),
-                )
-            )
-            buttons.append(row)
-        buttons.append(
             [
                 Button.inline("🔗 无水印直链", f"ui:dy:lnk:{token}".encode()),
                 Button.inline("✕ 关闭", f"ui:dy:cls:{token}".encode()),
-            ]
-        )
+            ],
+        ]
         return ("\n".join(lines), buttons)
 
     async def analyze_and_reply(self, chat_id: int, text: str) -> DouyinAnalysis | None:
@@ -224,6 +159,7 @@ class BotDouyinUI:
     ) -> tuple[str, tuple[str, list[list[Any]]] | None]:
         """Handle ``ui:dy:*`` callbacks. Returns ``(toast, optional_new_view)``."""
 
+        del sender_id
         if not parts or parts[0] == "help":
             return ("", self.render_guide())
         action = parts[0]
@@ -253,16 +189,6 @@ class BotDouyinUI:
                 "已展示直链",
                 (body, [[Button.inline("‹ 返回解析卡", f"ui:dy:card:{token}".encode())]]),
             )
-        if action in {"arc", "pub"}:
-            if self._on_enqueue is None:
-                return ("当前未开启队列入队", None)
-            archive_only = action == "arc"
-            media = analysis_to_incoming_media(analysis)
-            label = f"抖音_{analysis.author}" if analysis.author else "抖音"
-            accepted, _skipped = await self._on_enqueue(chat_id, sender_id, media, label, archive_only)
-            mode_label = "仅存网盘" if archive_only else ("发频道+存网盘" if self._archive_enabled else "发到频道")
-            note = f"✅ 已加入「{mode_label}」队列" if accepted else "ℹ️ 该作品之前已提交过"
-            return (note, self.render_card(token, analysis, status_note=note))
         if action == "dl":
             await event.answer("⬇️ 正在下载无水印原片并回传，请稍候…")
             wait_text, wait_btns = self.render_card(token, analysis, status_note="⬇️ 正在下载无水印原片并发送到聊天…")

@@ -8,7 +8,7 @@ from pathlib import Path
 import shutil
 import signal
 
-from tgvio.adapters.douyin_resolver import DouyinMediaDownloader, DouyinResolver
+from tgvio.adapters.douyin_resolver import DouyinResolver
 from tgvio.adapters.telegram.bot_ui import BotUIRouter
 from tgvio.adapters.telegram.bot_ui_douyin import BotDouyinUI
 from tgvio.adapters.telegram.discussion_resolver import BotApiDiscussionResolver
@@ -238,7 +238,6 @@ async def run(*, check_only: bool = False) -> None:
                 private_network_policy=settings.url_private_network_policy,
                 cookies_file=settings.ytdlp_cookies_file or None,
             ),
-            "douyin": DouyinMediaDownloader(douyin_resolver),
         }
         if source_coordinator is not None:
             download_routes["user_source"] = UserSourceDownloader(
@@ -424,8 +423,6 @@ async def run(*, check_only: bool = False) -> None:
             gateway.client,
             douyin_resolver,
             temp_root=settings.download_dir,
-            archive_enabled=settings.archive_enabled,
-            on_enqueue=intake_runtime.accept_douyin_media,
         )
         bot_ui = BotUIRouter(
             gateway.client,

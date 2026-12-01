@@ -6,9 +6,7 @@ import tempfile
 from types import SimpleNamespace
 import unittest
 
-from tgvio.adapters.douyin_resolver import DouyinMediaDownloader
-from tgvio.adapters.telegram.bot_ui import BotUIRouter
-from tgvio.adapters.telegram.bot_ui_douyin import BotDouyinUI, analysis_to_incoming_media
+from tgvio.adapters.telegram.bot_ui_douyin import BotDouyinUI
 from tgvio.domain.douyin import (
     DouyinAnalysis,
     extract_aweme_id,
@@ -16,7 +14,6 @@ from tgvio.domain.douyin import (
     parse_router_data,
     strip_watermark_url,
 )
-from tgvio.domain.job import MediaItem, MediaKind
 
 
 class DouyinDomainTests(unittest.TestCase):
@@ -151,12 +148,6 @@ class DouyinBotFlowTests(unittest.IsolatedAsyncioTestCase):
                 self.file_existed_during_send = Path(file).is_file()
                 sent_files.append((chat_id, file, caption, supports_streaming, attributes))
 
-        enqueued: list[tuple] = []
-
-        async def fake_enqueue(chat_id, owner_id, media, label, archive_only):
-            enqueued.append((chat_id, owner_id, media, label, archive_only))
-            return (len(media), 0)
-
         with tempfile.TemporaryDirectory() as tmp:
             temp_root = Path(tmp)
             client = FakeClient()
@@ -164,8 +155,6 @@ class DouyinBotFlowTests(unittest.IsolatedAsyncioTestCase):
                 client,
                 FakeDouyinResolver(analysis),
                 temp_root=temp_root,
-                archive_enabled=True,
-                on_enqueue=fake_enqueue,
             )
             result = await ui.analyze_and_reply(42, "复制打开抖音 https://v.douyin.com/test/")
             self.assertEqual(result, analysis)
@@ -173,11 +162,13 @@ class DouyinBotFlowTests(unittest.IsolatedAsyncioTestCase):
             card_text, buttons = edited_messages[0][2], edited_messages[0][3]
             self.assertIn("海边日落", card_text)
             self.assertIn("@小阮", card_text)
-            # Check all callback payloads <= 64 bytes
+            # Only direct download / direct link / close — no WebDAV or channel buttons
+            all_cb = [btn.data for row in buttons for btn in row]
+            for data in all_cb:
+                self.assertLessEqual(len(data), 64)
+                self.assertNotIn(b":arc:", data)
+                self.assertNotIn(b":pub:", data)
             dl_cb = buttons[0][0].data.decode()
-            for row in buttons:
-                for btn in row:
-                    self.assertLessEqual(len(btn.data), 64)
             token = dl_cb.split(":")[-1]
 
             class FakeEvent:
@@ -203,27 +194,11 @@ class DouyinBotFlowTests(unittest.IsolatedAsyncioTestCase):
             assert final_view is not None
             self.assertIn("服务器临时缓存已清空", final_view[0])
 
-            # Enqueue to WebDAV-only works cleanly
-            toast_arc, _view_arc = await ui.handle_action(42, 42, ["arc", token], ev)
-            self.assertIn("仅存网盘", toast_arc)
-            self.assertEqual(len(enqueued), 1)
-            self.assertTrue(enqueued[0][4])
-
-            # DouyinMediaDownloader route populates local_path cleanly
-            downloader = DouyinMediaDownloader(FakeDouyinResolver(analysis))
-            incoming = analysis_to_incoming_media(analysis)[0]
-            item = MediaItem(
-                index=0,
-                kind=MediaKind.VIDEO,
-                source=incoming.source,
-                caption=incoming.caption,
-                metadata=incoming.metadata,
-            )
-            dl_dir = temp_root / "job-1"
-            downloaded = await downloader.download(item, dl_dir)
-            self.assertTrue(Path(downloaded.local_path).is_file())
-            self.assertEqual(downloaded.size_bytes, 24)
-            self.assertTrue(downloaded.metadata["download_complete"])
+            # Direct link view works cleanly
+            toast_lnk, view_lnk = await ui.handle_action(42, 42, ["lnk", token], ev)
+            self.assertIn("直链", toast_lnk)
+            assert view_lnk is not None
+            self.assertIn("https://cdn.example/play/clean.mp4", view_lnk[0])
 
 
 if __name__ == "__main__":

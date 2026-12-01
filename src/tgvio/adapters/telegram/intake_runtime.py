@@ -34,7 +34,6 @@ from tgvio.application.job_runner import JobRunner
 from tgvio.application.publish_styles import resolve_style
 from tgvio.application.scheduler import OrderedPublishDispatcher, PhaseClaimGuard, PhaseClaimLostError
 from tgvio.config import Settings
-from tgvio.adapters.telegram.bot_ui_douyin import analysis_to_incoming_media
 from tgvio.domain.douyin import is_douyin_text
 from tgvio.domain.intake import SpoilerMode
 from tgvio.domain.job import Job, MediaKind
@@ -142,19 +141,6 @@ class TelethonIntakeRuntime(IntakeMediaMixin):
         if collection is None:
             return (False, 0, 0)
         return (True, len(collection.media), len(collection.captions))
-
-    async def accept_douyin_media(
-        self,
-        chat_id: int,
-        owner_id: int,
-        media: list[IncomingMedia],
-        label: str = "抖音",
-        archive_only: bool = False,
-    ) -> tuple[int, int]:
-        policy: dict = {"source_label": str(label or "抖音").strip() or "抖音"}
-        if archive_only:
-            policy["archive_only"] = True
-        return await self._accept_and_schedule(chat_id, int(owner_id), media, policy_extra=policy)
 
     async def handle_collection_ui_action(self, chat_id: int, sender_id: int, action: str) -> str:
         key = (int(chat_id), int(sender_id))
@@ -329,13 +315,6 @@ class TelethonIntakeRuntime(IntakeMediaMixin):
                 await self._accept_and_schedule(chat_id, sender_id, media)
             return
         if self._ui is not None and raw_text and is_douyin_text(raw_text):
-            if collection is not None and getattr(self._ui, "douyin", None) is not None:
-                try:
-                    analysis = await self._ui.douyin._resolver.analyze(raw_text)
-                    await self._collect_manual(collection, analysis_to_incoming_media(analysis))
-                except Exception as exc:  # noqa: BLE001
-                    await self._safe_send(chat_id, f"⚠️ 抖音链接解析失败：{exc}")
-                return
             await self._ui.analyze_douyin(chat_id, raw_text)
             return
         if self._settings.url_enabled:
