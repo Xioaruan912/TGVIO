@@ -202,6 +202,16 @@ class BotOpenListUITests(unittest.IsolatedAsyncioTestCase):
                 calls.append(("save", link, path, list(ids), dir_id))
                 return len(ids)
 
+            async def list_names(self, path: str, *, refresh: bool = True):
+                calls.append(("list_names", path, refresh))
+                return ["其他电影", "S02E01"]
+
+            async def remove(self, parent_dir: str, names: list[str]):
+                calls.append(("remove", parent_dir, list(names)))
+
+            async def mark_organize(self, paths: list[str], *, pending: bool = True):
+                calls.append(("mark_organize", list(paths), pending))
+
         edits: list[tuple] = []
 
         class FakeClient:
@@ -226,13 +236,17 @@ class BotOpenListUITests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(handled)
         token = next(iter(ui._shares))
         card_text, buttons = edits[-1]
+        self.assertIn("请选择存入位置", card_text)
         self.assertIn("庆余年合集", card_text)
         self.assertIn("/115/影视库", card_text)
+        # First row explicitly presents BOTH libraries side-by-side so the user always chooses one
+        first_row_data = [btn.data for btn in buttons[0]]
+        self.assertEqual(first_row_data, [f"ui:ol:s:sa:{token}:c".encode(), f"ui:ol:s:sa:{token}:a".encode()])
         for row in buttons:
             for btn in row:
                 self.assertLessEqual(len(btn.data), 64)
 
-        # Open file picker, step into folder d1, select item 0, and save into 影视库
+        # Open file picker, step into folder d1, select loose video ep1, and save into 影视库
         await ui.handle_action(42, 42, ["s", "pk", token], FakeEvent())
         await ui.handle_action(42, 42, ["s", "cd", token, "0"], FakeEvent())
         await ui.handle_action(42, 42, ["s", "t", token, "0"], FakeEvent())
@@ -241,6 +255,29 @@ class BotOpenListUITests(unittest.IsolatedAsyncioTestCase):
         assert view is not None
         self.assertIn("已秒存 1 项到 `/115/影视库`", view[0])
         self.assertEqual(calls[-1], ("save", "https://115cdn.com/s/sw123?password=abcd", "/115/影视库", ["ep1"], "d1"))
+        # Immediately offers Undo and Move-to-other-library buttons (all <= 64 bytes)
+        self.assertTrue(any(btn.data == f"ui:ol:s:un:{token}".encode() for row in view[1] for btn in row))
+        self.assertTrue(any(btn.data == f"ui:ol:s:mv:{token}:a".encode() for row in view[1] for btn in row))
+        for row in view[1]:
+            for btn in row:
+                self.assertLessEqual(len(btn.data), 64)
+
+        # Tap Undo-and-Move -> deletes auto-created loose-video folder S02E01 from 影视库, unmarks organize, and saves to 长视频!
+        _t_mv, view_mv, ans_mv = await ui.handle_action(42, 42, ["s", "mv", token, "a"], FakeEvent())
+        self.assertTrue(ans_mv)
+        assert view_mv is not None
+        self.assertIn(("remove", "/115/影视库", ["S02E01"]), calls)
+        self.assertIn(("mark_organize", ["/115/影视库/S02E01"], False), calls)
+        self.assertEqual(calls[-1], ("save", "https://115cdn.com/s/sw123?password=abcd", "/115/Yello/长视频", ["ep1"], "d1"))
+        self.assertIn("已秒存 1 项到 `/115/Yello/长视频`", view_mv[0])
+
+        # Tap Undo -> deletes S02E01.mkv from Yello/长视频 and restores explicit choice buttons
+        _t_un, view_un, ans_un = await ui.handle_action(42, 42, ["s", "un", token], FakeEvent())
+        self.assertTrue(ans_un)
+        assert view_un is not None
+        self.assertEqual(calls[-1], ("remove", "/115/Yello/长视频", ["S02E01.mkv"]))
+        self.assertIn("已撤销入库", view_un[0])
+        self.assertEqual([btn.data for btn in view_un[1][0]], [f"ui:ol:s:sa:{token}:c".encode(), f"ui:ol:s:sa:{token}:a".encode()])
 
     async def test_adult_magnet_handles_10008_with_one_tap_clean_and_retry(self) -> None:
         attempts = [0]
@@ -261,14 +298,21 @@ class BotOpenListUITests(unittest.IsolatedAsyncioTestCase):
                 attempts[0] += 1
                 if attempts[0] == 1:
                     raise OpenListApiError("115 提示「任务已存在」", code=500, already_exists=True)
+                target = f"{path}/{create_folder_name}" if create_folder_name else path
                 return OfflineSubmitResult(
-                    target_path=path,
+                    target_path=target,
                     tool="115 Cloud",
                     submitted=len(urls),
                     shares=0,
                     folder_created=create_folder_name,
                     marked_organize=mark_organize,
                 )
+
+            async def remove(self, parent_dir: str, names: list[str]):
+                removed_dirs.append((parent_dir, list(names)))
+
+            async def mark_organize(self, paths: list[str], *, pending: bool = True):
+                del paths, pending
 
             async def clean_115_offline(self, *, all_tasks=False):
                 del all_tasks
@@ -281,6 +325,7 @@ class BotOpenListUITests(unittest.IsolatedAsyncioTestCase):
             async def organize_recent(self):
                 return {"active": [], "items": []}
 
+        removed_dirs: list[tuple[str, list[str]]] = []
         sent: list[tuple] = []
 
         class FakeClient:
@@ -301,22 +346,42 @@ class BotOpenListUITests(unittest.IsolatedAsyncioTestCase):
         mag = "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=SSIS-999-C"
         handled = await ui.handle_cloud_links(42, mag)
         self.assertTrue(handled)
-        self.assertIn("成人磁力解析", sent[-1][0])
+        self.assertIn("成人磁力", sent[-1][0])
+        self.assertIn("请选择离线位置", sent[-1][0])
         self.assertIn("SSIS-999", sent[-1][0])
         self.assertIn("/115/Yello/长视频", sent[-1][0])
         token = next(iter(ui._magnets))
+        self.assertEqual(
+            [btn.data for btn in sent[-1][1][0]],
+            [f"ui:ol:m:go:{token}:c".encode(), f"ui:ol:m:go:{token}:a".encode()],
+        )
 
         # First submit hits 10008 -> offers clean-and-retry button
         _t1, view1, _a1 = await ui.handle_action(42, 42, ["m", "go", token, "a"], FakeEvent())
         assert view1 is not None
         self.assertTrue(any(b"ui:ol:m:cl:" in btn.data for row in view1[1] for btn in row))
 
-        # Tap clean-and-retry -> cleans 115 offline history and succeeds
+        # Tap clean-and-retry -> cleans 115 offline history, creates SSIS-999 folder, and offers Undo + Move
         _t2, view2, _a2 = await ui.handle_action(42, 42, ["m", "cl", token, "a"], FakeEvent())
         assert view2 is not None
         self.assertEqual(cleaned[0], 1)
         self.assertIn("已提交 1 条离线（115 Cloud）", view2[0])
-        self.assertIn("/115/Yello/长视频", view2[0])
+        self.assertIn("/115/Yello/长视频/SSIS-999", view2[0])
+        self.assertTrue(any(btn.data == f"ui:ol:m:un:{token}".encode() for row in view2[1] for btn in row))
+        self.assertTrue(any(btn.data == f"ui:ol:m:mv:{token}:c".encode() for row in view2[1] for btn in row))
+
+        # Tap Undo-and-Move -> deletes SSIS-999 folder from Yello/长视频 and re-submits into 影视库
+        _t_mv, view_mv, _a_mv = await ui.handle_action(42, 42, ["m", "mv", token, "c"], FakeEvent())
+        assert view_mv is not None
+        self.assertEqual(removed_dirs, [("/115/Yello/长视频", ["SSIS-999"])])
+        self.assertIn("/115/影视库/", view_mv[0])
+
+        # Tap Undo -> deletes newly created folder from 影视库 and cleans finished offline records
+        _t3, view3, _a3 = await ui.handle_action(42, 42, ["m", "un", token], FakeEvent())
+        assert view3 is not None
+        self.assertEqual(removed_dirs[-1][0], "/115/影视库")
+        self.assertEqual(cleaned[0], 3)
+        self.assertIn("已撤销本次离线", view3[0])
 
         # Verify Home Control Center integrates PPEEopenlist status & button
         class FakeControl:

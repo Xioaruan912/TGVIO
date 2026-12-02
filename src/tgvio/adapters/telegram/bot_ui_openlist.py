@@ -1,18 +1,12 @@
-"""Apple-inspired Telegram Bot UI for PPEEopenlist (115List) cloud workflows.
+"""Apple-inspired Telegram Bot UI controller for PPEEopenlist (115List) cloud workflows.
 
-Handles:
-- 115 Share link analysis, interactive file/season picking, and one-tap cloud
-  transfer into ``影视库`` or ``Yello/长视频`` (with automatic TMDB organize).
-- Magnet link & adult JAV/FC2 magnet parsing, tag/size ranking, smart target
-  routing (``Yello/长视频`` vs ``影视库``), 115 Cloud offline submission, and
-  one-tap 10008 stale-record cleanup & retry.
-- PPEEopenlist Hub panel (115 quota, API health, auto-organize status, 115
-  offline history cleaner, and built-in PanSou/BT resource search).
+Every cloud write (115 share save or magnet offline download) requires an explicit
+library choice (``🎬 影视库`` vs ``🔞 Yello/长视频`` — never writing to both) and
+immediately offers one-tap ``↩️ 撤销`` and ``🔀 撤回改存另一库`` to prevent mis-filing.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
 import logging
 import secrets
 import time
@@ -24,7 +18,19 @@ from tgvio.adapters.openlist_client import (
     OpenListApiError,
     PPEEOpenListClient,
     Share115Item,
-    Share115Peek,
+)
+from tgvio.adapters.telegram.bot_ui_openlist_views import (
+    MagnetSession,
+    MagnetUndoRecord,
+    SearchSession,
+    ShareSession,
+    ShareUndoRecord,
+    is_video_filename,
+    render_magnet_card,
+    render_search_card,
+    render_share_card,
+    short_text,
+    video_stem_hint,
 )
 from tgvio.adapters.telegram.bot_ui_pick import fmt_bytes
 from tgvio.domain.ppee_links import (
@@ -33,7 +39,6 @@ from tgvio.domain.ppee_links import (
     extract_share_password_reply,
     has_ppee_cloud_links,
     parse_115_share_links,
-    parse_adult_code,
     parse_magnets,
     recommend_target_library,
     suggest_cinema_folder,
@@ -42,41 +47,6 @@ from tgvio.observability import log_event
 
 _CACHE_TTL_SECONDS = 3600.0
 _CACHE_MAX_ENTRIES = 50
-_PICK_PAGE_SIZE = 6
-
-
-def _short(text: str, limit: int = 38) -> str:
-    clean = " ".join((text or "").split())
-    return clean if len(clean) <= limit else clean[: limit - 1] + "…"
-
-
-@dataclass
-class _ShareSession:
-    link: Share115Link
-    peek: Share115Peek
-    recommended: str  # "cinema" | "adult"
-    dir_stack: list[tuple[str, str]] = field(default_factory=list)  # [(dir_id, label)]
-    page: int = 0
-    selected_ids: set[str] = field(default_factory=set)
-    picking: bool = False
-    status_note: str = ""
-
-
-@dataclass
-class _MagnetSession:
-    magnets: list[ParsedMagnet]
-    recommended: str  # "cinema" | "adult"
-    selected: set[int] = field(default_factory=set)
-    status_note: str = ""
-    retry_clean_target: str = ""  # "c" | "a" when 10008 occurred
-
-
-@dataclass
-class _SearchSession:
-    query: str
-    hits: list[dict[str, Any]]
-    in_library: list[dict[str, Any]]
-    status_note: str = ""
 
 
 class BotOpenListUI:
@@ -85,9 +55,9 @@ class BotOpenListUI:
     def __init__(self, client, openlist: PPEEOpenListClient) -> None:
         self._client = client
         self._ol = openlist
-        self._shares: dict[str, tuple[float, _ShareSession]] = {}
-        self._magnets: dict[str, tuple[float, _MagnetSession]] = {}
-        self._searches: dict[str, tuple[float, _SearchSession]] = {}
+        self._shares: dict[str, tuple[float, ShareSession]] = {}
+        self._magnets: dict[str, tuple[float, MagnetSession]] = {}
+        self._searches: dict[str, tuple[float, SearchSession]] = {}
         self._awaiting_search: set[int] = set()
         self._awaiting_share_pwd: dict[int, tuple[float, Share115Link]] = {}
         self._log = logging.getLogger("tgvio.telegram.openlist_ui")
@@ -163,9 +133,9 @@ class BotOpenListUI:
 
         lines.extend(
             [
-                f"🎬 影视库：`{self._ol.cinema_path}`",
-                f"🔞 长视频：`{self._ol.adult_path}`",
-                f"📱 短视频：`{self._ol.shorts_path}`",
+                f"🎬 普通影视：`{self._ol.cinema_path}`",
+                f"🔞 成人长视频：`{self._ol.adult_path}`",
+                f"📱 短视频归档：`{self._ol.shorts_path}`",
             ]
         )
 
@@ -174,11 +144,11 @@ class BotOpenListUI:
             active = org.get("active") or []
             recent = org.get("items") or []
             if active:
-                names = "、".join(_short(str(a.get("path") or "").rsplit("/", 1)[-1], 16) for a in active[:2])
+                names = "、".join(short_text(str(a.get("path") or "").rsplit("/", 1)[-1], 16) for a in active[:2])
                 lines.append(f"✨ 整理中：{len(active)} 个目录（{names}）")
             elif recent:
                 last = recent[0]
-                last_name = _short(str(last.get("path") or "").rsplit("/", 1)[-1], 22)
+                last_name = short_text(str(last.get("path") or "").rsplit("/", 1)[-1], 22)
                 tag = "✅ 已自动整理" if last.get("done") else "⏳ 待人工确认"
                 lines.append(f"最近整理：{tag} · `{last_name}`")
         except Exception:  # noqa: BLE001
@@ -189,7 +159,7 @@ class BotOpenListUI:
         else:
             lines.append(
                 "──────────────────\n"
-                "直接把 **115 分享链接** 或 **磁力链接（支持番号/批量）** 发给我，自动识别入库目录并一键云端秒存/离线。"
+                "直接把 **115 分享链接** 或 **磁力链接** 发给我，会弹出按钮由你选择存入 **影视库** 或 **Yello/长视频**（入库后支持一键撤销防误入）。"
             )
 
         buttons: list[list[Any]] = [
@@ -210,7 +180,7 @@ class BotOpenListUI:
 
     # ------------------------------------------------------- incoming parsers
     async def handle_cloud_links(self, chat_id: int, raw_text: str) -> bool:
-        """Detect and open interactive cards for 115 shares and/or magnet links."""
+        """Detect and open interactive choice cards for 115 shares and/or magnet links."""
 
         shares = parse_115_share_links(raw_text)
         magnets = parse_magnets(raw_text)
@@ -322,25 +292,24 @@ class BotOpenListUI:
             items=len(peek.items),
             recommended=recommended,
         )
-        session = _ShareSession(link=active_share, peek=peek, recommended=recommended)
+        session = ShareSession(link=active_share, peek=peek, recommended=recommended)
         token = self._prune_and_put(self._shares, session)
-        text, buttons = self._render_share_card(token, session)
+        text, buttons = render_share_card(self._ol, token, session)
         await self._edit_or_send(chat_id, progress, text, buttons)
 
     async def _open_magnet_card(self, chat_id: int, magnets: list[ParsedMagnet]) -> None:
         adult_count = sum(1 for item in magnets if item.is_adult)
         recommended = "adult" if adult_count > 0 else "cinema"
         codes = {item.adult_code for item in magnets if item.adult_code}
-        # Multi-magnet smart selection: batch of distinct JAV codes selects all; multiple rips of 1 title selects best #1
         if len(magnets) == 1:
             selected = {0}
         elif recommended == "adult" and len(codes) >= 2:
             selected = set(range(min(len(magnets), 20)))
         else:
             selected = {0}
-        session = _MagnetSession(magnets=magnets[:20], recommended=recommended, selected=selected)
+        session = MagnetSession(magnets=magnets[:20], recommended=recommended, selected=selected)
         token = self._prune_and_put(self._magnets, session)
-        text, buttons = self._render_magnet_card(token, session)
+        text, buttons = render_magnet_card(self._ol, token, session)
         await self._client.send_message(chat_id, text, buttons=buttons, link_preview=False)
 
     async def search_and_reply(self, chat_id: int, query: str) -> None:
@@ -356,7 +325,7 @@ class BotOpenListUI:
             return
         progress = await self._client.send_message(
             chat_id,
-            f"🔍 正在通过 PPEEopenlist 搜索「{_short(clean, 30)}」…",
+            f"🔍 正在通过 PPEEopenlist 搜索「{short_text(clean, 30)}」…",
             link_preview=False,
         )
         try:
@@ -365,15 +334,15 @@ class BotOpenListUI:
             await self._edit_or_send(chat_id, progress, f"⚠️ 找资源失败：{exc}", None)
             return
         except Exception as exc:  # noqa: BLE001
-            self._log.warning("openlist.search.failed type=%s", type(exc).__name__)
+            log_event(self._log, logging.WARNING, "openlist.search.exception", exception_type=type(exc).__name__)
             await self._edit_or_send(chat_id, progress, "⚠️ 站内找资源暂时不可用，请稍后重试。", None)
             return
 
         hits = [item for item in (result.get("items") or []) if isinstance(item, dict) and item.get("url")][:8]
         in_lib = [item for item in (result.get("in_library") or []) if isinstance(item, dict)]
-        session = _SearchSession(query=clean, hits=hits, in_library=in_lib)
+        session = SearchSession(query=clean, hits=hits, in_library=in_lib)
         token = self._prune_and_put(self._searches, session)
-        text, buttons = self._render_search_card(token, session)
+        text, buttons = render_search_card(token, session)
         await self._edit_or_send(chat_id, progress, text, buttons)
 
     async def handle_pending_text(self, chat_id: int, raw_text: str) -> bool:
@@ -388,7 +357,6 @@ class BotOpenListUI:
             if time.monotonic() - ts > 600.0:
                 self._awaiting_share_pwd.pop(cid, None)
                 return False
-            # If the user sent a brand new link, clear the pending password prompt and let normal parsing run
             if has_ppee_cloud_links(raw_text):
                 self._awaiting_share_pwd.pop(cid, None)
                 return False
@@ -404,221 +372,6 @@ class BotOpenListUI:
                 await self._open_share_card(cid, updated)
                 return True
         return False
-
-    # -------------------------------------------------------------- renderers
-    def _render_share_card(self, token: str, session: _ShareSession) -> tuple[str, list[list[Any]]]:
-        peek = session.peek
-        rec_key = session.recommended
-        rec_label = self._ol.label_for(rec_key)
-        rec_path = self._ol.path_for(rec_key)
-        total_size = sum(item.size_bytes for item in peek.items if not item.is_dir)
-        size_part = f" · {fmt_bytes(total_size)}" if total_size else ""
-        pwd_part = f" · 提取码 `{peek.password or session.link.password}`" if (peek.password or session.link.password) else ""
-        title = _short(peek.title or session.link.raw_hint or f"分享 {peek.code}", 48)
-
-        if not session.picking:
-            lines = [
-                f"**☁️ 115 分享解析** · 推荐 {rec_label}",
-                "──────────────────",
-                f"**名称**：{title}",
-                f"**内容**：共 {len(peek.items)} 项{size_part}{pwd_part}",
-                f"**推荐目录**：`{rec_path}`",
-            ]
-            preview_lines: list[str] = []
-            for idx, item in enumerate(peek.items[:6], start=1):
-                icon = "📁" if item.is_dir else "🎬"
-                sz = f" · {fmt_bytes(item.size_bytes)}" if item.size_bytes else ""
-                preview_lines.append(f"`{idx}.` {icon} {_short(item.name, 34)}{sz}")
-            if preview_lines:
-                lines.append("──────────────────")
-                lines.extend(preview_lines)
-                if len(peek.items) > 6:
-                    lines.append(f"… 其余 {len(peek.items) - 6} 项可点「挑文件 / 选季」查看")
-            if session.status_note:
-                lines.append(f"──────────────────\n{session.status_note}")
-
-            n = len(peek.items)
-            c_btn = Button.inline(f"⚡ 秒存到 影视库 ({n}项)", f"ui:ol:s:sa:{token}:c".encode())
-            a_btn = Button.inline(f"⚡ 秒存到 Yello/长视频 ({n}项)", f"ui:ol:s:sa:{token}:a".encode())
-            alt_c = Button.inline("🎬 改存 影视库", f"ui:ol:s:sa:{token}:c".encode())
-            alt_a = Button.inline("🔞 改存 Yello/长视频", f"ui:ol:s:sa:{token}:a".encode())
-            primary = [a_btn] if rec_key == "adult" else [c_btn]
-            secondary = [alt_c if rec_key == "adult" else alt_a, Button.inline("📂 挑文件 / 选季", f"ui:ol:s:pk:{token}".encode())]
-            buttons: list[list[Any]] = [
-                primary,
-                secondary,
-                [Button.inline("✕ 关闭", f"ui:ol:cls:{token}".encode())],
-            ]
-            return ("\n".join(lines), buttons)
-
-        # Interactive file / season picker view
-        crumb = " / ".join(label for _id, label in session.dir_stack)
-        path_hdr = f"目录：`/{crumb}`" if crumb else f"根目录：`{title}`"
-        total_items = len(peek.items)
-        pages = max(1, (total_items + _PICK_PAGE_SIZE - 1) // _PICK_PAGE_SIZE)
-        page = max(0, min(session.page, pages - 1))
-        session.page = page
-        start = page * _PICK_PAGE_SIZE
-        chunk = peek.items[start : start + _PICK_PAGE_SIZE]
-        lines = [
-            f"**📂 115 挑文件 / 选季**（第 {page + 1}/{pages} 页）",
-            path_hdr + (f" · 已选 **{len(session.selected_ids)}** 项" if session.selected_ids else ""),
-            "──────────────────",
-        ]
-        for offset, item in enumerate(chunk, start=1):
-            mark = "✓" if item.item_id in session.selected_ids else "○"
-            icon = "📁" if item.is_dir else "🎬"
-            sz = f" · {fmt_bytes(item.size_bytes)}" if item.size_bytes else ""
-            lines.append(f"`{offset}.` {mark} {icon} {_short(item.name, 32)}{sz}")
-        if session.status_note:
-            lines.append(f"──────────────────\n{session.status_note}")
-
-        buttons = []
-        # Number toggle buttons (3 per row)
-        t_row: list[Any] = []
-        dir_row: list[Any] = []
-        for offset, item in enumerate(chunk, start=1):
-            abs_idx = start + offset - 1
-            lbl = f"✓ {offset}" if item.item_id in session.selected_ids else f"{offset}"
-            t_row.append(Button.inline(lbl, f"ui:ol:s:t:{token}:{abs_idx}".encode()))
-            if len(t_row) == 3:
-                buttons.append(t_row)
-                t_row = []
-            if item.is_dir and len(dir_row) < 3:
-                dir_row.append(Button.inline(f"📁 进 #{offset}", f"ui:ol:s:cd:{token}:{abs_idx}".encode()))
-        if t_row:
-            buttons.append(t_row)
-        if dir_row:
-            buttons.append(dir_row)
-
-        sel_n = len(session.selected_ids)
-        if sel_n > 0:
-            buttons.append(
-                [
-                    Button.inline(f"🎬 存影视库 ({sel_n})", f"ui:ol:s:ss:{token}:c".encode()),
-                    Button.inline(f"🔞 存长视频 ({sel_n})", f"ui:ol:s:ss:{token}:a".encode()),
-                ]
-            )
-        else:
-            buttons.append([Button.inline("☑️ 全选本层", f"ui:ol:s:all:{token}".encode())])
-
-        nav: list[Any] = []
-        if page > 0:
-            nav.append(Button.inline("‹ 上页", f"ui:ol:s:p:{token}:{page - 1}".encode()))
-        if session.dir_stack:
-            nav.append(Button.inline("⬆ 上一级", f"ui:ol:s:up:{token}".encode()))
-        else:
-            nav.append(Button.inline("‹ 概览", f"ui:ol:s:ov:{token}".encode()))
-        if page + 1 < pages:
-            nav.append(Button.inline("下页 ›", f"ui:ol:s:p:{token}:{page + 1}".encode()))
-        buttons.append(nav)
-        return ("\n".join(lines), buttons)
-
-    def _render_magnet_card(self, token: str, session: _MagnetSession) -> tuple[str, list[list[Any]]]:
-        magnets = session.magnets
-        rec_key = session.recommended
-        rec_path = self._ol.path_for(rec_key)
-        header = "**🔞 成人磁力解析**" if rec_key == "adult" else "**🧲 影视磁力解析**"
-        codes = list(dict.fromkeys(m.adult_code for m in magnets if m.adult_code))
-        lines = [
-            f"{header} · 共 {len(magnets)} 条",
-            "──────────────────",
-        ]
-        if codes:
-            code_str = " · ".join(f"`{c}`" for c in codes[:4]) + (" …" if len(codes) > 4 else "")
-            lines.append(f"**识别番号**：{code_str}")
-        lines.append(f"**推荐目录**：`{rec_path}`")
-        lines.append("──────────────────")
-        for idx, mag in enumerate(magnets[:6]):
-            mark = "✓" if idx in session.selected else "○"
-            tag_str = f" `[{'·'.join(mag.tags[:4])}]`" if mag.tags else ""
-            sz_str = f" · {fmt_bytes(mag.size_bytes)}" if mag.size_bytes else ""
-            prefix = f"`{idx + 1}.` {mark} " if len(magnets) > 1 else "• "
-            lines.append(f"{prefix}{_short(mag.title, 38)}{sz_str}{tag_str}")
-        if len(magnets) > 6:
-            lines.append(f"… 共解析 {len(magnets)} 条（已选 {len(session.selected)} 条）")
-        if session.status_note:
-            lines.append(f"──────────────────\n{session.status_note}")
-
-        buttons: list[list[Any]] = []
-        if session.retry_clean_target:
-            buttons.append(
-                [
-                    Button.inline(
-                        "🧹 清 115 离线记录并立即重试",
-                        f"ui:ol:m:cl:{token}:{session.retry_clean_target}".encode(),
-                    )
-                ]
-            )
-        if len(magnets) > 1:
-            t_row: list[Any] = []
-            for idx in range(min(len(magnets), 6)):
-                lbl = f"✓ {idx + 1}" if idx in session.selected else f"{idx + 1}"
-                t_row.append(Button.inline(lbl, f"ui:ol:m:t:{token}:{idx}".encode()))
-                if len(t_row) == 3:
-                    buttons.append(t_row)
-                    t_row = []
-            if t_row:
-                buttons.append(t_row)
-
-        sel_cnt = len(session.selected)
-        cnt_suffix = f" ({sel_cnt}条)" if len(magnets) > 1 else ""
-        a_primary = Button.inline(f"⚡ 离线到 Yello/长视频{cnt_suffix}", f"ui:ol:m:go:{token}:a".encode())
-        c_primary = Button.inline(f"⚡ 离线到 影视库{cnt_suffix}", f"ui:ol:m:go:{token}:c".encode())
-        a_alt = Button.inline("🔞 改存 Yello/长视频", f"ui:ol:m:go:{token}:a".encode())
-        c_alt = Button.inline("🎬 改存 影视库", f"ui:ol:m:go:{token}:c".encode())
-
-        if rec_key == "adult":
-            buttons.append([a_primary])
-            row2 = [c_alt]
-        else:
-            buttons.append([c_primary])
-            row2 = [a_alt]
-        if len(magnets) > 1:
-            row2.append(Button.inline(f"☑️ 全选 ({len(magnets)})", f"ui:ol:m:all:{token}".encode()))
-        row2.append(Button.inline("✕ 关闭", f"ui:ol:cls:{token}".encode()))
-        buttons.append(row2)
-        return ("\n".join(lines), buttons)
-
-    def _render_search_card(self, token: str, session: _SearchSession) -> tuple[str, list[list[Any]]]:
-        lines = [
-            f"**🔍 站内找资源**：`{_short(session.query, 28)}`",
-            "──────────────────",
-        ]
-        if session.in_library:
-            owned = "、".join(_short(str(x.get("title") or x.get("name") or ""), 16) for x in session.in_library[:3])
-            lines.append(f"📚 **片库已有**：{owned}（避免重复入库）")
-        if not session.hits:
-            lines.append("没有搜到可用资源，可换个关键词重试。")
-        else:
-            for idx, hit in enumerate(session.hits[:6], start=1):
-                icon = "☁️115" if hit.get("kind") == "115" else "🧲"
-                sz = hit.get("size_str") or (fmt_bytes(int(hit["size"])) if hit.get("size") else "")
-                tags = hit.get("tags") or []
-                tag_str = f" `[{'·'.join(str(t) for t in tags[:3])}]`" if tags else ""
-                src = str(hit.get("source") or "")
-                meta = " · ".join(part for part in (sz, src) if part)
-                lines.append(f"`{idx}.` {icon} {_short(str(hit.get('title') or ''), 34)}\n    {meta}{tag_str}")
-        if session.status_note:
-            lines.append(f"──────────────────\n{session.status_note}")
-
-        buttons: list[list[Any]] = []
-        row: list[Any] = []
-        for idx, hit in enumerate(session.hits[:6], start=1):
-            act_icon = "☁️" if hit.get("kind") == "115" else "🧲"
-            row.append(Button.inline(f"{act_icon} 存 #{idx}", f"ui:ol:f:sv:{token}:{idx - 1}".encode()))
-            if len(row) == 3:
-                buttons.append(row)
-                row = []
-        if row:
-            buttons.append(row)
-        buttons.append(
-            [
-                Button.inline("🔍 换个片名", b"ui:ol:f:ask"),
-                Button.inline("‹ 115 助手", b"ui:ol:home"),
-            ]
-        )
-        return ("\n".join(lines), buttons)
 
     # ------------------------------------------------------ callback dispatch
     async def handle_action(
@@ -662,6 +415,168 @@ class BotOpenListUI:
             return await self._handle_magnet_action(parts[1:], event)
         return ("", None, False)
 
+    # --------------------------------------------------------- share actions
+    async def _execute_share_save(
+        self,
+        session: ShareSession,
+        token: str,
+        target_key: str,
+        chosen_items: list[Share115Item],
+        event,
+        *,
+        already_answered: bool = False,
+        prefix_note: str = "",
+        dir_id_override: str | None = None,
+    ) -> tuple[str, tuple[str, list[list[Any]]] | None, bool]:
+        target_path = self._ol.path_for(target_key)
+        target_label = self._ol.label_for(target_key)
+        ids = [item.item_id for item in chosen_items]
+        if not ids:
+            return ("请先勾选要转存的项目", render_share_card(self._ol, token, session), already_answered)
+
+        if not already_answered:
+            await event.answer(f"⚡ 正在存入 {target_label} ({len(ids)}项)…")
+        session.status_note = f"⚡ **正在转存 {len(ids)} 项到 `{target_path}`…**"
+        try:
+            t_wait, b_wait = render_share_card(self._ol, token, session)
+            await event.edit(t_wait, buttons=b_wait, link_preview=False)
+        except Exception:  # noqa: BLE001
+            pass
+
+        cur_dir = dir_id_override if dir_id_override is not None else (session.dir_stack[-1][0] if session.dir_stack else "")
+        try:
+            saved = await self._ol.save_115_share(
+                session.link.canonical_url,
+                path=target_path,
+                ids=ids,
+                dir_id=cur_dir,
+            )
+        except OpenListApiError as exc:
+            log_event(
+                self._log,
+                logging.WARNING,
+                "openlist.share.save_failed",
+                share_code=session.link.code,
+                target=target_key,
+                api_code=exc.code,
+                reason=str(exc)[:140],
+            )
+            session.status_note = f"⚠️ 转存失败：{exc}"
+            return ("", render_share_card(self._ol, token, session), True)
+        except Exception as exc:  # noqa: BLE001
+            log_event(
+                self._log,
+                logging.WARNING,
+                "openlist.share.save_exception",
+                share_code=session.link.code,
+                target=target_key,
+                exception_type=type(exc).__name__,
+            )
+            session.status_note = f"⚠️ 转存失败（{type(exc).__name__}）"
+            return ("", render_share_card(self._ol, token, session), True)
+
+        loose_stem = ""
+        if target_key == "cinema" and all(not it.is_dir for it in chosen_items):
+            first_video = next((it.name for it in chosen_items if is_video_filename(it.name)), "")
+            if first_video:
+                loose_stem = video_stem_hint(first_video)
+
+        session.last_save = ShareUndoRecord(
+            target_key=target_key,
+            target_path=target_path,
+            item_names=tuple(item.name for item in chosen_items if item.name),
+            ids=tuple(ids),
+            dir_id=cur_dir,
+            loose_video_stem=loose_stem,
+            saved_count=saved,
+        )
+        log_event(
+            self._log,
+            logging.INFO,
+            "openlist.share.save_ok",
+            share_code=session.link.code,
+            target=target_key,
+            saved=saved,
+        )
+        follow = (
+            "✨ PPEEopenlist 已触发 TMDB 海报与自动整理命名"
+            if target_key == "cinema"
+            else "✨ 将由 PPEEopenlist 私密片库自动扫描刮削与命名"
+        )
+        session.picking = False
+        session.selected_ids.clear()
+        head = f"{prefix_note}\n" if prefix_note else ""
+        session.status_note = (
+            f"{head}✅ **已秒存 {saved} 项到 `{target_path}`**\n"
+            f"{follow}\n"
+            "若选错分类，可点下方 **↩️ 撤销** 立即删除或一键改存另一库。"
+        )
+        return ("", render_share_card(self._ol, token, session), True)
+
+    async def _undo_share_save(self, session: ShareSession) -> tuple[bool, str, ShareUndoRecord | None]:
+        undo = session.last_save
+        if undo is None:
+            return (False, "没有可撤销的入库记录。", None)
+
+        to_remove = list(undo.item_names)
+        if undo.loose_video_stem and undo.target_key == "cinema" and hasattr(self._ol, "list_names"):
+            try:
+                existing = await self._ol.list_names(undo.target_path, refresh=True)
+                stem = undo.loose_video_stem
+                matched_folders = [n for n in existing if n == stem or n.startswith(f"{stem} (")]
+                if matched_folders:
+                    to_remove = [matched_folders[-1]]
+                else:
+                    direct_hits = [n for n in undo.item_names if n in existing]
+                    if direct_hits:
+                        to_remove = direct_hits
+            except Exception:  # noqa: BLE001
+                pass
+
+        if not to_remove:
+            session.last_save = None
+            return (False, "无法定位刚存入的文件名，请在 PPEEopenlist 手动检查。", undo)
+
+        try:
+            await self._ol.remove(undo.target_path, to_remove)
+        except OpenListApiError as exc:
+            log_event(
+                self._log,
+                logging.WARNING,
+                "openlist.share.undo_failed",
+                share_code=session.link.code,
+                target=undo.target_key,
+                api_code=exc.code,
+                reason=str(exc)[:140],
+            )
+            return (False, f"⚠️ 撤销删除失败：{exc}", undo)
+        except Exception as exc:  # noqa: BLE001
+            log_event(
+                self._log,
+                logging.WARNING,
+                "openlist.share.undo_exception",
+                share_code=session.link.code,
+                exception_type=type(exc).__name__,
+            )
+            return (False, f"⚠️ 撤销失败（{type(exc).__name__}）", undo)
+
+        if undo.target_key == "cinema" and hasattr(self._ol, "mark_organize"):
+            try:
+                await self._ol.mark_organize([f"{undo.target_path}/{n}" for n in to_remove], pending=False)
+            except Exception:  # noqa: BLE001
+                pass
+
+        session.last_save = None
+        log_event(
+            self._log,
+            logging.INFO,
+            "openlist.share.undo_ok",
+            share_code=session.link.code,
+            target=undo.target_key,
+            removed=len(to_remove),
+        )
+        return (True, f"↩️ **已撤销入库**：已从 `{undo.target_path}` 删除 {len(to_remove)} 项。", undo)
+
     async def _handle_share_action(
         self,
         chat_id: int,
@@ -674,22 +589,22 @@ class BotOpenListUI:
         if len(parts) < 2:
             return ("", None, False)
         act, token = parts[0], parts[1]
-        session: _ShareSession | None = self._get(self._shares, token)
+        session: ShareSession | None = self._get(self._shares, token)
         if session is None:
             return ("解析已过期，请重新发送 115 分享链接", None, False)
 
         if act == "pk":
             session.picking = True
-            return ("进入挑文件模式", self._render_share_card(token, session), False)
+            return ("进入挑文件模式", render_share_card(self._ol, token, session), False)
         if act == "ov":
             session.picking = False
-            return ("", self._render_share_card(token, session), False)
+            return ("", render_share_card(self._ol, token, session), False)
         if act == "p" and len(parts) >= 3:
             session.page = max(0, int(parts[2]))
-            return ("", self._render_share_card(token, session), False)
+            return ("", render_share_card(self._ol, token, session), False)
         if act == "all":
             session.selected_ids = {item.item_id for item in session.peek.items}
-            return (f"已选本层 {len(session.selected_ids)} 项", self._render_share_card(token, session), False)
+            return (f"已选本层 {len(session.selected_ids)} 项", render_share_card(self._ol, token, session), False)
         if act == "t" and len(parts) >= 3:
             idx = int(parts[2])
             if 0 <= idx < len(session.peek.items):
@@ -698,17 +613,14 @@ class BotOpenListUI:
                     session.selected_ids.discard(item_id)
                 else:
                     session.selected_ids.add(item_id)
-            return ("", self._render_share_card(token, session), False)
+            return ("", render_share_card(self._ol, token, session), False)
         if act == "cd" and len(parts) >= 3:
             idx = int(parts[2])
             if 0 <= idx < len(session.peek.items) and session.peek.items[idx].is_dir:
                 folder = session.peek.items[idx]
                 await event.answer(f"📂 正在打开 {folder.name[:20]}…")
                 try:
-                    sub_peek = await self._ol.peek_115_share(
-                        session.link.canonical_url,
-                        dir_id=folder.item_id,
-                    )
+                    sub_peek = await self._ol.peek_115_share(session.link.canonical_url, dir_id=folder.item_id)
                     session.dir_stack.append((folder.item_id, folder.name))
                     session.peek = sub_peek
                     session.selected_ids.clear()
@@ -716,93 +628,232 @@ class BotOpenListUI:
                     session.status_note = ""
                 except OpenListApiError as exc:
                     session.status_note = f"⚠️ 打开目录失败：{exc}"
-                return ("", self._render_share_card(token, session), True)
-            return ("", self._render_share_card(token, session), False)
+                return ("", render_share_card(self._ol, token, session), True)
+            return ("", render_share_card(self._ol, token, session), False)
         if act == "up":
             if session.dir_stack:
                 session.dir_stack.pop()
                 parent_id = session.dir_stack[-1][0] if session.dir_stack else ""
                 await event.answer("⬆ 返回上一级目录…")
                 try:
-                    session.peek = await self._ol.peek_115_share(
-                        session.link.canonical_url,
-                        dir_id=parent_id,
-                    )
+                    session.peek = await self._ol.peek_115_share(session.link.canonical_url, dir_id=parent_id)
                     session.selected_ids.clear()
                     session.page = 0
                     session.status_note = ""
                 except OpenListApiError as exc:
                     session.status_note = f"⚠️ 返回失败：{exc}"
-                return ("", self._render_share_card(token, session), True)
+                return ("", render_share_card(self._ol, token, session), True)
             session.picking = False
-            return ("", self._render_share_card(token, session), False)
+            return ("", render_share_card(self._ol, token, session), False)
+        if act == "un":
+            await event.answer("↩️ 正在撤销并删除刚存入的文件…")
+            _ok, msg, _prev = await self._undo_share_save(session)
+            session.status_note = msg
+            return ("", render_share_card(self._ol, token, session), True)
+        if act == "mv" and len(parts) >= 3:
+            new_target = "adult" if parts[2] == "a" else "cinema"
+            await event.answer(f"🔀 正在撤回并改存到 {self._ol.label_for(new_target)}…")
+            prev = session.last_save
+            ok, msg, _ = await self._undo_share_save(session)
+            if not ok or prev is None:
+                session.status_note = msg
+                return ("", render_share_card(self._ol, token, session), True)
+            by_id = {it.item_id: it for it in session.peek.items}
+            items_to_save = [
+                by_id.get(item_id) or Share115Item(item_id=item_id, name=name, is_dir=False, size_bytes=0)
+                for item_id, name in zip(prev.ids, prev.item_names + ("",) * len(prev.ids))
+            ]
+            return await self._execute_share_save(
+                session,
+                token,
+                new_target,
+                items_to_save,
+                event,
+                already_answered=True,
+                prefix_note=f"↩️ 已从 `{prev.target_path}` 撤回",
+                dir_id_override=prev.dir_id,
+            )
         if act in {"sa", "ss"} and len(parts) >= 3:
             target_key = "adult" if parts[2] == "a" else "cinema"
-            target_path = self._ol.path_for(target_key)
-            target_label = self._ol.label_for(target_key)
-            ids = (
-                [item.item_id for item in session.peek.items]
+            chosen_items = (
+                list(session.peek.items)
                 if act == "sa"
-                else [item.item_id for item in session.peek.items if item.item_id in session.selected_ids]
+                else [item for item in session.peek.items if item.item_id in session.selected_ids]
             )
-            if not ids:
-                return ("请先勾选要转存的项目", self._render_share_card(token, session), False)
-            await event.answer(f"⚡ 正在秒存 {len(ids)} 项到 {target_label}…")
-            session.status_note = f"⚡ **正在转存 {len(ids)} 项到 `{target_path}`…**"
+            return await self._execute_share_save(session, token, target_key, chosen_items, event)
+        return ("", None, False)
+
+    # -------------------------------------------------------- magnet actions
+    async def _execute_magnet_submit(
+        self,
+        session: MagnetSession,
+        token: str,
+        target_code: str,
+        chosen: list[ParsedMagnet],
+        event,
+        *,
+        clean_first: bool = False,
+        already_answered: bool = False,
+        prefix_note: str = "",
+    ) -> tuple[str, tuple[str, list[list[Any]]] | None, bool]:
+        target_key = "adult" if target_code == "a" else "cinema"
+        target_path = self._ol.path_for(target_key)
+        target_label = self._ol.label_for(target_key)
+
+        if clean_first:
+            if not already_answered:
+                await event.answer("🧹 正在清理 115 历史离线记录并重试…")
+            session.status_note = "🧹 **正在清理 115 已完成/失败离线记录…**"
+            session.retry_clean_target = ""
             try:
-                t_wait, b_wait = self._render_share_card(token, session)
+                t_wait, b_wait = render_magnet_card(self._ol, token, session)
                 await event.edit(t_wait, buttons=b_wait, link_preview=False)
             except Exception:  # noqa: BLE001
                 pass
-            cur_dir = session.dir_stack[-1][0] if session.dir_stack else ""
             try:
-                saved = await self._ol.save_115_share(
-                    session.link.canonical_url,
-                    path=target_path,
-                    ids=ids,
-                    dir_id=cur_dir,
-                )
+                await self._ol.clean_115_offline(all_tasks=False)
+            except OpenListApiError as exc:
+                session.status_note = f"⚠️ 清理离线记录失败：{exc}"
+                return ("", render_magnet_card(self._ol, token, session), True)
+        else:
+            if not already_answered:
+                await event.answer(f"⚡ 正在提交 {len(chosen)} 条离线到 {target_label}…")
+            session.status_note = f"⚡ **正在提交 {len(chosen)} 条磁力到 `{target_path}`…**"
+            session.retry_clean_target = ""
+            try:
+                t_wait, b_wait = render_magnet_card(self._ol, token, session)
+                await event.edit(t_wait, buttons=b_wait, link_preview=False)
+            except Exception:  # noqa: BLE001
+                pass
+
+        folder_name = ""
+        mark_org = target_key == "cinema"
+        if len(chosen) == 1:
+            if target_key == "adult":
+                folder_name = chosen[0].adult_code or suggest_cinema_folder(chosen[0].title)
+            else:
+                folder_name = suggest_cinema_folder(chosen[0].title)
+
+        try:
+            res = await self._ol.submit_offline(
+                target_path,
+                [m.url for m in chosen],
+                create_folder_name=folder_name,
+                mark_organize=mark_org,
+            )
+        except OpenListApiError as exc:
+            log_event(
+                self._log,
+                logging.WARNING,
+                "openlist.magnet.submit_failed",
+                target=target_key,
+                count=len(chosen),
+                api_code=exc.code,
+                already_exists=exc.already_exists,
+                reason=str(exc)[:140],
+            )
+            session.status_note = f"⚠️ 提交失败：{exc}"
+            if exc.already_exists:
+                session.retry_clean_target = target_code
+            return ("", render_magnet_card(self._ol, token, session), True)
+        except Exception as exc:  # noqa: BLE001
+            log_event(
+                self._log,
+                logging.WARNING,
+                "openlist.magnet.submit_exception",
+                target=target_key,
+                count=len(chosen),
+                exception_type=type(exc).__name__,
+            )
+            session.status_note = f"⚠️ 提交离线失败（{type(exc).__name__}）"
+            return ("", render_magnet_card(self._ol, token, session), True)
+
+        session.last_submit = MagnetUndoRecord(
+            target_key=target_key,
+            base_path=target_path,
+            target_path=res.target_path,
+            folder_created=res.folder_created,
+            marked_organize=res.marked_organize,
+            urls=tuple(m.url for m in chosen),
+            submitted=res.submitted,
+        )
+        log_event(
+            self._log,
+            logging.INFO,
+            "openlist.magnet.submit_ok",
+            target=target_key,
+            submitted=res.submitted,
+            tool=res.tool,
+            folder_created=bool(res.folder_created),
+        )
+        tail = (
+            "✨ 115 云端离线完成后，PPEEopenlist 将自动 TMDB 整理命名与配海报"
+            if target_key == "cinema"
+            else "✨ 115 云端离线完成后，将自动进入私密片库刮削封面与番号命名"
+        )
+        head = f"{prefix_note}\n" if prefix_note else ""
+        session.status_note = (
+            f"{head}✅ **已提交 {res.submitted} 条离线（{res.tool}）**\n"
+            f"路径：`{res.target_path}`\n{tail}\n"
+            "若选错分类，可点下方 **↩️ 撤销** 删除本次目录并清记录，或一键改投另一库。"
+        )
+        return ("", render_magnet_card(self._ol, token, session), True)
+
+    async def _undo_magnet_submit(self, session: MagnetSession) -> tuple[bool, str, MagnetUndoRecord | None]:
+        undo = session.last_submit
+        if undo is None:
+            return (False, "没有可撤销的离线记录。", None)
+
+        if undo.marked_organize and undo.folder_created and hasattr(self._ol, "mark_organize"):
+            try:
+                await self._ol.mark_organize([undo.target_path], pending=False)
+            except Exception:  # noqa: BLE001
+                pass
+
+        removed_dir = False
+        if undo.folder_created and hasattr(self._ol, "remove"):
+            try:
+                await self._ol.remove(undo.base_path, [undo.folder_created])
+                removed_dir = True
             except OpenListApiError as exc:
                 log_event(
                     self._log,
                     logging.WARNING,
-                    "openlist.share.save_failed",
-                    share_code=session.link.code,
-                    target=target_key,
+                    "openlist.magnet.undo_remove_failed",
+                    target=undo.target_key,
                     api_code=exc.code,
                     reason=str(exc)[:140],
                 )
-                session.status_note = f"⚠️ 转存失败：{exc}"
-                return ("", self._render_share_card(token, session), True)
-            except Exception as exc:  # noqa: BLE001
-                log_event(
-                    self._log,
-                    logging.WARNING,
-                    "openlist.share.save_exception",
-                    share_code=session.link.code,
-                    target=target_key,
-                    exception_type=type(exc).__name__,
-                )
-                session.status_note = f"⚠️ 转存失败（{type(exc).__name__}）"
-                return ("", self._render_share_card(token, session), True)
-            log_event(
-                self._log,
-                logging.INFO,
-                "openlist.share.save_ok",
-                share_code=session.link.code,
-                target=target_key,
-                saved=saved,
+                return (False, f"⚠️ 撤销删除目录失败：{exc}", undo)
+
+        cleaned_cnt = 0
+        if hasattr(self._ol, "clean_115_offline"):
+            try:
+                cl = await self._ol.clean_115_offline(all_tasks=False)
+                cleaned_cnt = int((cl or {}).get("removed") or 0)
+            except Exception:  # noqa: BLE001
+                pass
+
+        session.last_submit = None
+        log_event(
+            self._log,
+            logging.INFO,
+            "openlist.magnet.undo_ok",
+            target=undo.target_key,
+            removed_dir=removed_dir,
+            cleaned_records=cleaned_cnt,
+        )
+        if removed_dir:
+            msg = (
+                f"↩️ **已撤销本次离线**：已删除目录 `{undo.target_path}`"
+                f"并清理 {cleaned_cnt} 条已完成离线记录（若 115 仍在下载中，请在 115 离线列表顺手取消）。"
             )
-            follow = (
-                "✨ PPEEopenlist 已触发 TMDB 海报与自动整理命名"
-                if target_key == "cinema"
-                else "✨ 将由 PPEEopenlist 私密片库自动扫描刮削与命名"
+        else:
+            msg = (
+                f"↩️ **已清理 {cleaned_cnt} 条 115 已完成离线记录**"
+                "（多条批量未单独建目录，为保护原有片库未批量删文件）。"
             )
-            session.picking = False
-            session.selected_ids.clear()
-            session.status_note = f"✅ **已秒存 {saved} 项到 `{target_path}`**\n{follow}"
-            return ("", self._render_share_card(token, session), True)
-        return ("", None, False)
+        return (True, msg, undo)
 
     async def _handle_magnet_action(
         self,
@@ -812,7 +863,7 @@ class BotOpenListUI:
         if len(parts) < 2:
             return ("", None, False)
         act, token = parts[0], parts[1]
-        session: _MagnetSession | None = self._get(self._magnets, token)
+        session: MagnetSession | None = self._get(self._magnets, token)
         if session is None:
             return ("解析已过期，请重新发送磁力链接", None, False)
 
@@ -823,103 +874,52 @@ class BotOpenListUI:
                     session.selected.discard(idx)
                 else:
                     session.selected.add(idx)
-            return ("", self._render_magnet_card(token, session), False)
+            return ("", render_magnet_card(self._ol, token, session), False)
         if act == "all":
             session.selected = set(range(len(session.magnets)))
-            return (f"已全选 {len(session.selected)} 条", self._render_magnet_card(token, session), False)
-        if act in {"go", "cl"} and len(parts) >= 3:
-            target_code = parts[2]
-            target_key = "adult" if target_code == "a" else "cinema"
-            target_path = self._ol.path_for(target_key)
-            target_label = self._ol.label_for(target_key)
+            return (f"已全选 {len(session.selected)} 条", render_magnet_card(self._ol, token, session), False)
+        if act == "un":
+            await event.answer("↩️ 正在撤销本次离线并清理目录…")
+            _ok, msg, _prev = await self._undo_magnet_submit(session)
+            session.status_note = msg
+            return ("", render_magnet_card(self._ol, token, session), True)
+        if act == "mv" and len(parts) >= 3:
+            new_code = parts[2]
+            new_label = self._ol.label_for("adult" if new_code == "a" else "cinema")
+            await event.answer(f"🔀 正在撤回并改投到 {new_label}…")
+            prev = session.last_submit
+            ok, msg, _ = await self._undo_magnet_submit(session)
+            if not ok or prev is None:
+                session.status_note = msg
+                return ("", render_magnet_card(self._ol, token, session), True)
             chosen = [session.magnets[i] for i in sorted(session.selected) if 0 <= i < len(session.magnets)]
             if not chosen:
-                return ("请至少选择 1 条磁力链接", self._render_magnet_card(token, session), False)
-
-            if act == "cl":
-                await event.answer("🧹 正在清理 115 历史离线记录并重试…")
-                session.status_note = "🧹 **正在清理 115 已完成/失败离线记录…**"
-                session.retry_clean_target = ""
-                try:
-                    t_wait, b_wait = self._render_magnet_card(token, session)
-                    await event.edit(t_wait, buttons=b_wait, link_preview=False)
-                except Exception:  # noqa: BLE001
-                    pass
-                try:
-                    await self._ol.clean_115_offline(all_tasks=False)
-                except OpenListApiError as exc:
-                    session.status_note = f"⚠️ 清理离线记录失败：{exc}"
-                    return ("", self._render_magnet_card(token, session), True)
-            else:
-                await event.answer(f"⚡ 正在提交 {len(chosen)} 条离线到 {target_label}…")
-                session.status_note = f"⚡ **正在提交 {len(chosen)} 条磁力到 `{target_path}`…**"
-                session.retry_clean_target = ""
-                try:
-                    t_wait, b_wait = self._render_magnet_card(token, session)
-                    await event.edit(t_wait, buttons=b_wait, link_preview=False)
-                except Exception:  # noqa: BLE001
-                    pass
-
-            folder_name = ""
-            mark_org = False
-            if target_key == "cinema":
-                mark_org = True
-                if len(chosen) == 1:
-                    folder_name = suggest_cinema_folder(chosen[0].title)
-            try:
-                res = await self._ol.submit_offline(
-                    target_path,
-                    [m.url for m in chosen],
-                    create_folder_name=folder_name,
-                    mark_organize=mark_org,
-                )
-            except OpenListApiError as exc:
-                log_event(
-                    self._log,
-                    logging.WARNING,
-                    "openlist.magnet.submit_failed",
-                    target=target_key,
-                    count=len(chosen),
-                    api_code=exc.code,
-                    already_exists=exc.already_exists,
-                    reason=str(exc)[:140],
-                )
-                session.status_note = f"⚠️ 提交失败：{exc}"
-                if exc.already_exists:
-                    session.retry_clean_target = target_code
-                return ("", self._render_magnet_card(token, session), True)
-            except Exception as exc:  # noqa: BLE001
-                log_event(
-                    self._log,
-                    logging.WARNING,
-                    "openlist.magnet.submit_exception",
-                    target=target_key,
-                    count=len(chosen),
-                    exception_type=type(exc).__name__,
-                )
-                session.status_note = f"⚠️ 提交离线失败（{type(exc).__name__}）"
-                return ("", self._render_magnet_card(token, session), True)
-            log_event(
-                self._log,
-                logging.INFO,
-                "openlist.magnet.submit_ok",
-                target=target_key,
-                submitted=res.submitted,
-                tool=res.tool,
+                chosen = session.magnets[:1]
+            return await self._execute_magnet_submit(
+                session,
+                token,
+                new_code,
+                chosen,
+                event,
+                clean_first=False,
+                already_answered=True,
+                prefix_note=f"↩️ 已从 `{prev.target_path}` 撤回",
             )
-
-            tail = (
-                "✨ 115 云端离线完成后，PPEEopenlist 将自动 TMDB 整理命名与配海报"
-                if target_key == "cinema"
-                else "✨ 115 云端离线完成后，将自动进入私密片库刮削封面与番号命名"
+        if act in {"go", "cl"} and len(parts) >= 3:
+            chosen = [session.magnets[i] for i in sorted(session.selected) if 0 <= i < len(session.magnets)]
+            if not chosen:
+                return ("请至少选择 1 条磁力链接", render_magnet_card(self._ol, token, session), False)
+            return await self._execute_magnet_submit(
+                session,
+                token,
+                parts[2],
+                chosen,
+                event,
+                clean_first=(act == "cl"),
             )
-            session.status_note = (
-                f"✅ **已提交 {res.submitted} 条离线（{res.tool}）**\n"
-                f"路径：`{res.target_path}`\n{tail}"
-            )
-            return ("", self._render_magnet_card(token, session), True)
         return ("", None, False)
 
+    # -------------------------------------------------------- search actions
     async def _handle_search_action(
         self,
         chat_id: int,
@@ -936,7 +936,7 @@ class BotOpenListUI:
                 (
                     "**🔍 PPEEopenlist 站内找资源**\n──────────────────\n"
                     "直接发送要搜的**电影 / 剧集 / 综艺片名**（也可随时发 `/find 片名`），"
-                    "将并发检索 115 盘搜与免验证 BT 源，并自动提示片库是否已有。",
+                    "将并发检索 115 盘搜与免验证 BT 源，选中后再自选存入影视库或长视频。",
                     [[Button.inline("✕ 取消", b"ui:ol:f:can")]],
                 ),
                 False,
@@ -944,31 +944,23 @@ class BotOpenListUI:
         if act == "can":
             self._awaiting_search.discard(int(chat_id))
             return ("已取消", await self.render_hub(), False)
-        if act == "sv" and len(parts) >= 3:
+        if act in {"op", "sv"} and len(parts) >= 3:
             token, idx = parts[1], int(parts[2])
-            session: _SearchSession | None = self._get(self._searches, token)
+            session: SearchSession | None = self._get(self._searches, token)
             if session is None:
                 return ("搜索结果已过期，请重新搜索", None, False)
             if not 0 <= idx < len(session.hits):
-                return ("条目不存在", self._render_search_card(token, session), False)
+                return ("条目不存在", render_search_card(token, session), False)
             hit = session.hits[idx]
             url = str(hit.get("url") or "").strip()
             title = str(hit.get("title") or session.query).strip()
-            kind = str(hit.get("kind") or "")
-            await event.answer("⚡ 正在提交到 影视库…")
-            try:
-                folder = suggest_cinema_folder(title)
-                res = await self._ol.submit_offline(
-                    self._ol.cinema_path,
-                    [url],
-                    create_folder_name=("" if kind == "115" else folder),
-                    mark_organize=(kind != "115"),
-                )
-                label = "115 云端秒存" if kind == "115" or res.shares > 0 else f"115 离线（{res.tool}）"
-                session.status_note = f"✅ 已提交 #{idx + 1}（{label}）→ `{res.target_path}`"
-            except OpenListApiError as exc:
-                session.status_note = f"⚠️ 提交 #{idx + 1} 失败：{exc}"
-            return ("", self._render_search_card(token, session), True)
+            await event.answer(f"正在打开 #{idx + 1} 选择存入位置…")
+            handled = await self.handle_cloud_links(chat_id, f"{title}\n{url}")
+            if not handled:
+                session.status_note = f"⚠️ 条目 #{idx + 1} 不是有效的 115 分享或磁力链接。"
+            else:
+                session.status_note = f"👇 已打开 #{idx + 1}，请在下方卡片选择存入 **影视库** 或 **Yello/长视频**。"
+            return ("", render_search_card(token, session), True)
         return ("", None, False)
 
     async def _edit_or_send(self, chat_id: int, message, text: str, buttons) -> None:

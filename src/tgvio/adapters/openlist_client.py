@@ -432,6 +432,18 @@ class PPEEOpenListClient:
             return
         await self._request("POST", "/fs/remove", json_body={"dir": parent_dir, "names": names})
 
+    async def list_names(self, path: str, *, refresh: bool = True) -> list[str]:
+        """List entry names directly under ``path`` (used for targeted undo lookup)."""
+
+        data = await self._request(
+            "POST",
+            "/fs/list",
+            json_body={"path": path, "page": 1, "per_page": 500, "refresh": bool(refresh)},
+            timeout_seconds=30.0,
+        )
+        content = (data or {}).get("content") or []
+        return [str(entry.get("name") or "") for entry in content if isinstance(entry, dict) and entry.get("name")]
+
     async def mark_organize(self, paths: list[str], *, pending: bool = True) -> None:
         if not paths:
             return
