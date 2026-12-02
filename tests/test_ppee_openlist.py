@@ -41,8 +41,8 @@ class PPEELinkParserTests(unittest.TestCase):
         shares = parse_115_share_links(text)
         self.assertEqual(len(shares), 3)
         self.assertEqual(shares[0].code, "sw3abc12345")
-        self.assertEqual(shares[0].password, "ab12")
-        self.assertEqual(shares[0].canonical_url, "https://115cdn.com/s/sw3abc12345?password=ab12")
+        self.assertEqual(shares[0].password, "Ab12")
+        self.assertEqual(shares[0].canonical_url, "https://115cdn.com/s/sw3abc12345?password=Ab12")
         self.assertEqual(shares[1].code, "sw9xyz67890")
         self.assertEqual(shares[1].password, "9k8m")
         self.assertEqual(shares[2].code, "sw0pub00001")
@@ -53,11 +53,11 @@ class PPEELinkParserTests(unittest.TestCase):
         s1 = parse_115_share_links("https://115.com/s/sw1aaabbbcc 访问码：ab12复制这段内容，可在115App中打开")
         self.assertEqual([(x.code, x.password) for x in s1], [("sw1aaabbbcc", "ab12")])
 
-        # Wrapped brackets / backticks / bold / 为 / receive_code / invisible chars
+        # Wrapped brackets / backticks / bold / 为 / receive_code / invisible chars — case preserved!
         s2 = parse_115_share_links("https://115cdn.com/s/sw2aaabbbcc\u200b 提取码：【Q8W2】")
-        self.assertEqual([(x.code, x.password) for x in s2], [("sw2aaabbbcc", "q8w2")])
-        s3 = parse_115_share_links("提取码: `z9x8`\nhttps://115an.com/s/sw3aaabbbcc")
-        self.assertEqual([(x.code, x.password) for x in s3], [("sw3aaabbbcc", "z9x8")])
+        self.assertEqual([(x.code, x.password) for x in s2], [("sw2aaabbbcc", "Q8W2")])
+        s3 = parse_115_share_links("提取码: `z9X8`\nhttps://115an.com/s/sw3aaabbbcc")
+        self.assertEqual([(x.code, x.password) for x in s3], [("sw3aaabbbcc", "z9X8")])
         s4 = parse_115_share_links("115.com/s/sw4aaabbbcc#zz99")
         self.assertEqual([(x.code, x.password, x.password_from_tail) for x in s4], [("sw4aaabbbcc", "zz99", True)])
 
@@ -75,8 +75,8 @@ class PPEELinkParserTests(unittest.TestCase):
         self.assertEqual(len(merged), 1)
         self.assertEqual(merged[0].password, "ra50")
         self.assertIn("沙丘", merged[0].raw_hint)
-        self.assertEqual(extract_share_password_reply("`Ra50`"), "ra50")
-        self.assertEqual(extract_share_password_reply("访问码：q8w2复制"), "q8w2")
+        self.assertEqual(extract_share_password_reply("`Ra50`"), "Ra50")
+        self.assertEqual(extract_share_password_reply("访问码：Q8w2复制"), "Q8w2")
 
         # 115 JSON error classification
         msg12, already12, need12 = classify_openlist_error(
@@ -384,11 +384,17 @@ class BotOpenListUITests(unittest.IsolatedAsyncioTestCase):
         await ui.handle_cloud_links(42, "https://115cdn.com/s/swh7wy33no3")
         self.assertIn("需要访问码", edits[-1])
 
-        # User replies with the 4-char access code -> automatically retries and renders share card
-        consumed = await ui.handle_pending_text(42, "ra50")
+        # User replies in uppercase RA50 for a lowercase ra50 share -> tries exact RA50 first, then falls back to ra50
+        consumed = await ui.handle_pending_text(42, "RA50")
         self.assertTrue(consumed)
         self.assertIn("沙丘：预言", edits[-1])
-        self.assertEqual(peek_links[-1], "https://115cdn.com/s/swh7wy33no3?password=ra50")
+        self.assertEqual(
+            peek_links[-2:],
+            [
+                "https://115cdn.com/s/swh7wy33no3?password=RA50",
+                "https://115cdn.com/s/swh7wy33no3?password=ra50",
+            ],
+        )
 
     async def test_extract_cloud_text_includes_telegram_hyperlink_entities_and_buttons(self) -> None:
         msg = SimpleNamespace(

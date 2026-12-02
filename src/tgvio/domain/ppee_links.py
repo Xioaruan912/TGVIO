@@ -131,16 +131,19 @@ def parse_size_bytes(text: str | None) -> int | None:
 
 
 def extract_share_password_reply(text: str | None) -> str:
-    """Extract a 4-char 115 access code from a user's standalone reply message."""
+    """Extract a 4-char 115 access code from a user's standalone reply message.
+
+    115 receive codes are case-sensitive (e.g. ``ra50`` != ``RA50``), so exact case is preserved.
+    """
 
     raw = _INVISIBLE_RE.sub("", text or "").strip()
     if not raw:
         return ""
     stripped = raw.strip("`\"'*「」『』【】[]()（） \t\r\n")
     if re.fullmatch(r"[a-z0-9]{4}", stripped, re.IGNORECASE):
-        return stripped.lower()
+        return stripped
     pm = _SHARE_QUERY_PASS_RE.search(raw) or _SHARE_LABEL_PASS_RE.search(raw)
-    return pm.group(1).lower() if pm else ""
+    return pm.group(1) if pm else ""
 
 
 def parse_115_share_links(text: str | None) -> list[Share115Link]:
@@ -178,11 +181,11 @@ def parse_115_share_links(text: str | None) -> list[Share115Link]:
             or _SHARE_LABEL_PASS_RE.search(before_seg)
         )
         if pm:
-            password = pm.group(1).lower()
+            password = pm.group(1)
         else:
             tm = _SHARE_TAIL_RE.search(tail)
             if tm:
-                password = tm.group(1).lower()
+                password = tm.group(1)
                 from_tail = True
 
         # Extract surrounding text on the same line or preceding line as title hint

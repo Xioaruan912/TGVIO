@@ -242,27 +242,33 @@ class BotOpenListUI:
             "openlist.share.peek_start",
             share_code=share.code,
             has_code=bool(share.password),
+            code_has_upper=any(c.isupper() for c in share.password),
             from_tail=share.password_from_tail,
         )
         active_share = share
         try:
             peek = await self._ol.peek_115_share(active_share.canonical_url)
         except OpenListApiError as exc:
-            # If a tail fragment like #2025 was mistaken for a password on a public share, retry once without password
-            if exc.needs_password and active_share.password and active_share.password_from_tail:
-                fallback = Share115Link(
+            fallbacks: list[str] = []
+            if exc.needs_password and active_share.password:
+                if active_share.password != active_share.password.lower():
+                    fallbacks.append(active_share.password.lower())
+                if active_share.password_from_tail:
+                    fallbacks.append("")
+            for alt_pwd in fallbacks:
+                candidate = Share115Link(
                     code=active_share.code,
-                    password="",
+                    password=alt_pwd,
                     url=active_share.url,
                     raw_hint=active_share.raw_hint,
                 )
                 try:
-                    peek = await self._ol.peek_115_share(fallback.canonical_url)
-                    active_share = fallback
+                    peek = await self._ol.peek_115_share(candidate.canonical_url)
+                    active_share = candidate
+                    exc = None  # type: ignore[assignment]
+                    break
                 except OpenListApiError as retry_exc:
                     exc = retry_exc
-                else:
-                    exc = None  # type: ignore[assignment]
             if exc is not None:
                 log_event(
                     self._log,
@@ -270,19 +276,20 @@ class BotOpenListUI:
                     "openlist.share.peek_failed",
                     share_code=active_share.code,
                     has_code=bool(active_share.password),
+                    code_has_upper=any(c.isupper() for c in active_share.password),
                     api_code=exc.code,
                     needs_code=exc.needs_password,
                     reason=str(exc)[:140],
                 )
                 if exc.needs_password:
                     self._awaiting_share_pwd[cid] = (time.monotonic(), active_share)
-                    hint = "未识别到提取码" if not active_share.password else "识别到的提取码未能通过校验"
+                    hint = "未识别到提取码" if not active_share.password else "识别到的提取码未能通过校验（115 访问码区分大小写）"
                     await self._edit_or_send(
                         chat_id,
                         progress,
                         f"🔑 **115 分享（`{active_share.code}`）需要访问码**\n"
                         f"状态：{hint}\n"
-                        "请直接回复 **4 位访问码**（例如 `ab12`），或重新发送带提取码的完整链接。",
+                        "请直接回复 **4 位访问码**（注意区分大小写），或重新发送带提取码的完整链接。",
                         [[Button.inline("✕ 取消", b"ui:ol:s:pwc")]],
                     )
                     return
