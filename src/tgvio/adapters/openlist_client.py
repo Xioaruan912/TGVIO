@@ -713,3 +713,143 @@ class PPEEOpenListClient:
         encoded = quote((query or "").strip())
         data = await self._request("GET", f"/tgvio/search?q={encoded}&limit={int(limit)}", timeout_seconds=15.0)
         return dict(data or {})
+
+    async def search_adult_resources(self, query: str) -> dict[str, Any]:
+        clean = (query or "").strip()
+        if not clean:
+            raise OpenListApiError("请输入要检索的番号或关键词", code=400)
+        data = await self._request(
+            "POST",
+            "/admin/tgvio/adult/resources/search",
+            json_body={"q": clean},
+            timeout_seconds=25.0,
+        )
+        return dict(data or {})
+
+    async def list_entries(self, path: str, *, refresh: bool = False) -> list[dict[str, Any]]:
+        data = await self._request(
+            "POST",
+            "/fs/list",
+            json_body={"path": path, "page": 1, "per_page": 500, "refresh": bool(refresh)},
+            timeout_seconds=30.0,
+        )
+        content = (data or {}).get("content") or []
+        return [
+            {
+                "name": str(entry.get("name") or ""),
+                "is_dir": bool(entry.get("is_dir")),
+                "size": int(entry.get("size") or 0),
+            }
+            for entry in content
+            if isinstance(entry, dict) and entry.get("name")
+        ]
+
+    async def library_duplicates(self) -> dict[str, Any]:
+        data = await self._request("GET", "/tgvio/library/duplicates", timeout_seconds=20.0)
+        return dict(data or {})
+
+    async def library_relocate(self, path: str, *, title: str = "", year: int = 0) -> dict[str, Any]:
+        data = await self._request(
+            "POST",
+            "/tgvio/library/relocate",
+            json_body={"path": path, "title": title, "year": int(year)},
+            timeout_seconds=35.0,
+        )
+        return dict(data or {})
+
+    async def organize_pending(self, dir_path: str | None = None) -> dict[str, Any]:
+        target = quote((dir_path or self._cinema_path).strip() or self._cinema_path)
+        data = await self._request("GET", f"/tgvio/organize?dir={target}", timeout_seconds=15.0)
+        return dict(data or {})
+
+    async def poster_search(self, query: str, *, year: int = 0) -> list[dict[str, Any]]:
+        clean = (query or "").strip()
+        if not clean:
+            return []
+        data = await self._request(
+            "POST",
+            "/tgvio/posters/search",
+            json_body={"query": clean, "year": int(year)},
+            timeout_seconds=20.0,
+        )
+        results = (data or {}).get("results") or []
+        return [dict(item) for item in results if isinstance(item, dict)]
+
+    async def poster_set(
+        self,
+        name: str,
+        *,
+        dir_path: str,
+        kind: str,
+        tmdb_id: int,
+        season: int = 0,
+    ) -> dict[str, Any]:
+        data = await self._request(
+            "POST",
+            "/tgvio/posters/set",
+            json_body={
+                "name": name,
+                "dir": dir_path,
+                "kind": kind,
+                "id": int(tmdb_id),
+                "season": int(season),
+            },
+            timeout_seconds=20.0,
+        )
+        return dict(data or {})
+
+    async def offline_status(self, hashes: list[str] | tuple[str, ...] = ()) -> list[dict[str, Any]]:
+        clean_hashes = [str(h).strip().lower() for h in hashes if str(h).strip()]
+        data = await self._request(
+            "POST",
+            "/admin/tgvio/offline/status",
+            json_body={"hashes": clean_hashes},
+            timeout_seconds=25.0,
+        )
+        tasks = (data or {}).get("tasks") or []
+        return [dict(item) for item in tasks if isinstance(item, dict)]
+
+    async def subtitles_status(self) -> bool:
+        data = await self._request("GET", "/tgvio/subtitles/status", timeout_seconds=10.0)
+        return bool((data or {}).get("enabled"))
+
+    async def subtitles_search(self, video_path: str, query: str = "") -> list[dict[str, Any]]:
+        data = await self._request(
+            "POST",
+            "/tgvio/subtitles/search",
+            json_body={"path": video_path, "q": (query or "").strip()},
+            timeout_seconds=25.0,
+        )
+        items = (data or {}).get("items") or []
+        return [dict(item) for item in items if isinstance(item, dict)]
+
+    async def subtitles_files(self, sub_id: int) -> list[dict[str, Any]]:
+        data = await self._request(
+            "POST",
+            "/tgvio/subtitles/files",
+            json_body={"id": int(sub_id)},
+            timeout_seconds=20.0,
+        )
+        items = (data or {}).get("items") or []
+        return [dict(item) for item in items if isinstance(item, dict)]
+
+    async def subtitles_save(
+        self,
+        video_path: str,
+        *,
+        sub_id: int,
+        filename: str,
+        lang: str = "",
+    ) -> str:
+        data = await self._request(
+            "POST",
+            "/tgvio/subtitles/save",
+            json_body={
+                "path": video_path,
+                "id": int(sub_id),
+                "file": filename,
+                "lang": lang,
+            },
+            timeout_seconds=35.0,
+        )
+        return str((data or {}).get("name") or filename)

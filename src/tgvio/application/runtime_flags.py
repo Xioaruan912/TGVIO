@@ -9,6 +9,7 @@ DEFAULT_FLAGS: dict[str, str] = {
     "alerts_enabled": "true",
     "daily_cleanup_enabled": "true",
     "daily_cleanup_time": "06:00",
+    "stealth_mode": "true",
 }
 
 

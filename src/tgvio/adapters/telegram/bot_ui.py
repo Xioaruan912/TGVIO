@@ -85,6 +85,7 @@ class BotUIRouter:
         live_tracker: LiveJobTracker | None = None,
         draft_summary: Callable[[int, int], tuple[bool, int, int]] | None = None,
         on_collection_action: Callable[[int, int, str], Awaitable[str]] | None = None,
+        stealth_fn: Callable[[], bool] | None = None,
     ) -> None:
         self._client = client
         self._control = control
@@ -95,9 +96,18 @@ class BotUIRouter:
         self._live_tracker = live_tracker
         self._draft_summary = draft_summary
         self._on_collection_action = on_collection_action
+        self._stealth_fn = stealth_fn
         self._quick_media_handler: Callable[[int, int, str, str], Awaitable[tuple[str, tuple[str, list[list[Any]]] | None]]] | None = None
         self._pick = BotPickUI(source, archive_enabled=control.archive_enabled)
         self._log = logging.getLogger("tgvio.telegram.ui")
+
+    def _mask_private_path(self, raw_path: str) -> str:
+        text = str(raw_path or "")
+        if self._stealth_fn is not None and self._stealth_fn() and "yello" in text.lower():
+            if "短视频" in text:
+                return "/@space/短视频"
+            return "/@space/扩展库"
+        return text
 
     def bind_quick_media_handler(
         self,
@@ -148,6 +158,12 @@ class BotUIRouter:
             await self._client.send_message(chat_id, "PPEEopenlist 私密磁力检索未启用。", link_preview=False)
             return
         await self._openlist.search_adult_and_reply(chat_id, query)
+
+    async def open_doctor_openlist(self, chat_id: int) -> None:
+        if self._openlist is None:
+            await self._client.send_message(chat_id, "PPEEopenlist 片库体检未启用。", link_preview=False)
+            return
+        await self._openlist.open_doctor(chat_id)
 
     async def handle_smart_text(self, chat_id: int, text: str) -> bool:
         if self._openlist is None:
@@ -247,7 +263,8 @@ class BotUIRouter:
             no = active_item.get("number") or "?"
             lines.append(f"进度：`#{no}` {compact_job_status(active_item)}")
         if arc["enabled"]:
-            arc_line = f"网盘：`{arc['root']}` · 已备份 {arc_committed}"
+            arc_root = self._mask_private_path(arc["root"])
+            arc_line = f"网盘：`{arc_root}` · 已备份 {arc_committed}"
             if arc_failed:
                 arc_line += f" · ⚠️ 失败 {arc_failed}"
             lines.append(arc_line)
@@ -450,12 +467,13 @@ class BotUIRouter:
         status = await self._control.status()
         arc = status["archive"]
         cache = status.get("cache")
+        arc_root = self._mask_private_path(arc["root"]) if arc.get("root") else ""
         lines = [
             "**TGVIO · 网盘与存储**",
             "──────────────────",
             f"队列状态：{'⏸ 已暂停' if status['queue_paused'] else '● 运行中'}",
             f"目标频道：`{status['destination']}`",
-            f"网盘归档：{'已开启 `' + arc['root'] + '`' if arc['enabled'] else '未开启'}",
+            f"网盘归档：{'已开启 `' + arc_root + '`' if arc['enabled'] else '未开启'}",
             f"本地缓存：{fmt_bytes(cache['bytes_used']) if cache else '0 B'}"
             + (f"（可清理 {cache['eligible_jobs']} 项）" if cache else ""),
             f"磁盘剩余：{fmt_bytes(status.get('disk_free_bytes'))}",
@@ -488,6 +506,7 @@ class BotUIRouter:
             f"防剧透遮罩：`{_SPOILER_LABELS.get(cfg['spoiler_mode'], cfg['spoiler_mode'])}`",
             f"异常私信提醒：{'开' if flags.get('alerts_enabled') else '关'}",
             f"每日自动整理：{'开' if flags.get('daily_cleanup_enabled') else '关'}",
+            f"隐私隐身文案：{'开' if flags.get('stealth_mode', True) else '关'}",
         ]
         style_row = [
             Button.inline(
@@ -514,6 +533,12 @@ class BotUIRouter:
                 Button.inline(
                     f"🧹 每日清理: {'开' if flags.get('daily_cleanup_enabled') else '关'}",
                     b"ui:cf:fl:daily_cleanup_enabled",
+                ),
+            ],
+            [
+                Button.inline(
+                    f"🕵️ 隐身文案: {'开' if flags.get('stealth_mode', True) else '关'}",
+                    b"ui:cf:fl:stealth_mode",
                 ),
             ],
             [Button.inline("‹ 返回控制台", b"ui:home")],
@@ -665,10 +690,11 @@ class BotUIRouter:
             await event.answer(toast[:180] if toast else "")
         if view is not None:
             text, buttons = view
+            clean_btns = buttons if buttons else None
             try:
-                await event.edit(text, buttons=buttons, link_preview=False)
+                await event.edit(text, buttons=clean_btns, link_preview=False)
             except MessageNotModifiedError:
                 pass
             except Exception:  # noqa: BLE001 - fall back to fresh message if original vanished
-                await self._client.send_message(chat_id, text, buttons=buttons, link_preview=False)
+                await self._client.send_message(chat_id, text, buttons=clean_btns, link_preview=False)
         raise events.StopPropagation

@@ -35,6 +35,7 @@ from tgvio.application.auto_recovery import (
     AutoRecoveryService,
 )
 from tgvio.application.cache_cleanup import CacheCleanupRuntime, CacheCleanupService
+from tgvio.application.openlist_monitor import OpenListHealthMonitor
 from tgvio.application.flood_wait import FloodWaitGate
 from tgvio.application.alerts import AlertRuntime
 from tgvio.application.maintenance import HistoryMaintenanceRuntime, HistoryMaintenanceService
@@ -443,6 +444,7 @@ async def run(*, check_only: bool = False) -> None:
             transformer=FFmpegMediaTransformer(),
         )
         bot_openlist = None
+        openlist_monitor = None
         if settings.openlist_enabled:
             openlist_client = PPEEOpenListClient(
                 settings.openlist_url,
@@ -453,7 +455,16 @@ async def run(*, check_only: bool = False) -> None:
                 shorts_path=settings.archive_remote_root or "/115/Yello/短视频",
                 webdav_url=settings.archive_url,
             )
-            bot_openlist = BotOpenListUI(gateway.client, openlist_client)
+            bot_openlist = BotOpenListUI(
+                gateway.client,
+                openlist_client,
+                stealth_fn=lambda: runtime_flags.bool("stealth_mode", True),
+            )
+            openlist_monitor = OpenListHealthMonitor(
+                openlist_client,
+                intake_runtime.notify_source_owner,
+                runtime_flags,
+            )
         live_tracker = LiveJobTracker(gateway.client, bot_control)
         bot_ui = BotUIRouter(
             gateway.client,
@@ -465,6 +476,7 @@ async def run(*, check_only: bool = False) -> None:
             live_tracker=live_tracker,
             draft_summary=intake_runtime.draft_summary,
             on_collection_action=intake_runtime.handle_collection_ui_action,
+            stealth_fn=lambda: runtime_flags.bool("stealth_mode", True),
         )
         intake_runtime.attach_ui(bot_ui)
         await intake_runtime.configure_menu()
@@ -476,6 +488,8 @@ async def run(*, check_only: bool = False) -> None:
         await notification_runtime.start()
         await alert_runtime.start()
         await maintenance_runtime.start()
+        if openlist_monitor is not None:
+            await openlist_monitor.start()
         recoverable = await repository.list_by_states(
             (
                 JobState.RECEIVED,
@@ -557,6 +571,8 @@ async def run(*, check_only: bool = False) -> None:
                     loop.remove_signal_handler(sig)
         finally:
             await live_tracker.stop()
+            if openlist_monitor is not None:
+                await openlist_monitor.stop()
             await alert_runtime.stop()
             await maintenance_runtime.stop()
             await notification_runtime.stop()

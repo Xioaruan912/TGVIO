@@ -3,13 +3,16 @@ from __future__ import annotations
 import asyncio
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
+import logging
 from pathlib import Path
 import shutil
+import time
 
 from tgvio.application.auto_recovery import archive_failure_waits_for_recovery
 from tgvio.application.ports import JobRepository
 from tgvio.domain.archive import ArchivePackageState, ArchivePolicy
 from tgvio.domain.job import Job, JobState
+from tgvio.observability import log_event
 
 
 _ARCHIVE_ACTIVE = {
@@ -134,11 +137,55 @@ class CacheCleanupService:
             await self._repository.save(job)
             removed_jobs += 1
             removed_bytes += size
+        if job_ids is None:
+            orphan_jobs, orphan_bytes = await self._sweep_orphan_dirs(force=force)
+            removed_jobs += orphan_jobs
+            removed_bytes += orphan_bytes
         return CacheCleanupResult(
             removed_jobs=removed_jobs,
             removed_bytes=removed_bytes,
             blocked_by_archive=blocked,
         )
+
+    async def _sweep_orphan_dirs(self, *, force: bool) -> tuple[int, int]:
+        if not self._download_root.is_dir():
+            return 0, 0
+        removed = 0
+        freed = 0
+        now_ts = time.time()
+        min_orphan_hours = min(float(self._retention_hours), 6.0)
+        for path in list(self._download_root.glob("job-*")):
+            if not path.is_dir() or path.is_symlink():
+                continue
+            try:
+                if path.resolve().parent != self._download_root:
+                    continue
+            except OSError:
+                continue
+            cand_id = path.name[4:]
+            if not cand_id:
+                continue
+            job = await self._repository.get(cand_id)
+            if job is not None:
+                continue
+            try:
+                age_hours = max(0.0, (now_ts - path.stat().st_mtime) / 3600.0)
+            except OSError:
+                continue
+            if not force and age_hours < min_orphan_hours:
+                continue
+            size = await asyncio.to_thread(self._path_size, path)
+            await asyncio.to_thread(self._remove_tree, path)
+            removed += 1
+            freed += size
+            log_event(
+                logging.getLogger("tgvio.cache_cleanup"),
+                logging.INFO,
+                "cache.orphan_dir.removed",
+                orphan_job_id=cand_id,
+                freed_bytes=size,
+            )
+        return removed, freed
 
     async def _archive_blocks(self, job: Job) -> bool:
         package = await self._repository.get_archive_package_for_job(job.id)

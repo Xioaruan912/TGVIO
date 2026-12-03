@@ -13,9 +13,7 @@ from __future__ import annotations
 import asyncio
 from dataclasses import dataclass, field
 import logging
-import secrets
-import time
-from typing import Any, Iterable
+from typing import Iterable
 
 from telethon import TelegramClient, events
 from telethon.tl import functions, types
@@ -251,6 +249,11 @@ class TelethonIntakeRuntime(IntakeMediaMixin, IntakeManualMixin):
                 else:
                     query = raw_text[len(parts[0]) :].strip()
                     await self._ui.search_adult_openlist(chat_id, query)
+            elif cmd == "/doctor":
+                if self._ui is None or not hasattr(self._ui, "open_doctor_openlist"):
+                    await self._safe_send(chat_id, "片库体检尚未就绪。")
+                else:
+                    await self._ui.open_doctor_openlist(chat_id)
             elif cmd in {"/douyin", "/dl"}:
                 if self._ui is None:
                     await self._safe_send(chat_id, "视频无水印解析功能尚未就绪。")
@@ -638,59 +641,3 @@ class TelethonIntakeRuntime(IntakeMediaMixin, IntakeManualMixin):
             log_event(self._log, logging.WARNING, "telegram.send.failed", "Failed to send a message",
                       exception_type=type(exc).__name__)
             return None
-
-    async def _offer_unbegun_media(
-        self,
-        chat_id: int,
-        sender_id: int,
-        media: list[IncomingMedia],
-    ) -> None:
-        if self._ui is not None and hasattr(self._ui, "offer_quick_media") and media:
-            now = time.monotonic()
-            expired = [k for k, (ts, _, _, _) in self._quick_media_batches.items() if now - ts > 3600.0]
-            for k in expired:
-                self._quick_media_batches.pop(k, None)
-            while len(self._quick_media_batches) >= 50:
-                oldest = min(self._quick_media_batches, key=lambda k: self._quick_media_batches[k][0])
-                self._quick_media_batches.pop(oldest, None)
-            token = secrets.token_hex(4)
-            self._quick_media_batches[token] = (now, int(chat_id), int(sender_id), list(media))
-            await self._ui.offer_quick_media(int(chat_id), token, len(media))
-            return
-        await self._notify_unbegun(chat_id, sender_id)
-
-    async def handle_quick_media_action(
-        self,
-        chat_id: int,
-        sender_id: int,
-        act: str,
-        token: str,
-    ) -> tuple[str, tuple[str, list[list[Any]]] | None]:
-        entry = self._quick_media_batches.pop(token, None)
-        if entry is None or (time.monotonic() - entry[0] > 3600.0):
-            return ("快捷卡片已过期，请重发媒体", ("⚠️ 该快捷操作卡片已过期，请重新转发媒体。", []))
-        _ts, stored_chat, stored_sender, batch = entry
-        if act == "ign":
-            return ("已忽略", ("已忽略本次转发的媒体。", []))
-        if act == "col":
-            key = (stored_chat or int(chat_id), stored_sender or int(sender_id))
-            collection = self._manual_collections.get(key)
-            if collection is None:
-                await self._begin_collection(key[0], key[1])
-                collection = self._manual_collections.get(key)
-            if collection is None:
-                return ("无法进入收集模式", ("⚠️ 启动 `/begin` 收集失败，请手动输入 `/begin`。", []))
-            await self._collect_manual(collection, batch)
-            return ("已加入收集草稿", (f"📥 已将 {len(batch)} 个媒体转入 `/begin` 草稿，可继续转发或点结束。", []))
-        if act in {"pub", "arc"}:
-            archive_only = act == "arc"
-            policy_extra = {"archive_only": True} if archive_only else None
-            await self._accept_and_schedule(
-                stored_chat or int(chat_id),
-                stored_sender or int(sender_id),
-                batch,
-                policy_extra=policy_extra,
-            )
-            label = "☁️ 仅存短视频网盘" if archive_only else "📤 发频道 + 存短视频网盘"
-            return ("已提交任务", (f"✅ 已提交 {len(batch)} 个媒体（{label}）。", []))
-        return ("未识别的操作", None)

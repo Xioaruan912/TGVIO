@@ -127,16 +127,17 @@ class OpenListShareMixin:
             peek=peek,
             recommended=recommended,
             owned_hints=tuple(owned_hints),
+            chat_id=cid,
             message=progress,
         )
         token = self._prune_and_put(self._shares, session)
-        text, buttons = render_share_card(self._ol, token, session)
-        await self._edit_or_send(chat_id, progress, text, buttons)
+        text, buttons = render_share_card(self._ol, token, session, stealth=self.stealth_enabled)
+        session.message = await self._edit_or_send(chat_id, progress, text, buttons)
 
     async def _open_share_batch_card(self, chat_id: int, shares: list[Share115Link]) -> None:
         session = ShareBatchSession(shares=tuple(shares[:25]), page=0)
         token = self._prune_and_put(self._share_batches, session)
-        text, buttons = render_share_batch_card(token, session)
+        text, buttons = render_share_batch_card(token, session, stealth=self.stealth_enabled)
         await self._client.send_message(chat_id, text, buttons=buttons, link_preview=False)
 
     async def _execute_share_save(
@@ -162,7 +163,7 @@ class OpenListShareMixin:
             await event.answer(f"⚡ 正在存入 {target_label} ({len(ids)}项)…")
         session.status_note = f"⚡ **正在转存 {len(ids)} 项到 `{target_path}`…**"
         try:
-            t_wait, b_wait = render_share_card(self._ol, token, session)
+            t_wait, b_wait = render_share_card(self._ol, token, session, stealth=self.stealth_enabled)
             await event.edit(t_wait, buttons=b_wait, link_preview=False)
         except Exception:  # noqa: BLE001
             pass
@@ -196,7 +197,7 @@ class OpenListShareMixin:
                 reason=str(exc)[:140],
             )
             session.status_note = f"⚠️ 转存失败：{exc}"
-            return ("", render_share_card(self._ol, token, session), True)
+            return ("", render_share_card(self._ol, token, session, stealth=self.stealth_enabled), True)
         except Exception as exc:  # noqa: BLE001
             log_event(
                 self._log,
@@ -207,7 +208,7 @@ class OpenListShareMixin:
                 exception_type=type(exc).__name__,
             )
             session.status_note = f"⚠️ 转存失败（{type(exc).__name__}）"
-            return ("", render_share_card(self._ol, token, session), True)
+            return ("", render_share_card(self._ol, token, session, stealth=self.stealth_enabled), True)
 
         if target_key == "adult" and hasattr(self._ol, "invalidate_adult_cache"):
             self._ol.invalidate_adult_cache()
@@ -230,9 +231,15 @@ class OpenListShareMixin:
             made_dir=made_dir,
         )
         session.organize_note = "⏳ 等待 TMDB 整理结果…" if target_key == "cinema" else ""
+        session.redacted = False
+        session.media_path = ""
+        session.tmdb_token = ""
+        session.tmdb_candidates = ()
         if target_key == "cinema":
             watch_targets = tuple(landed_names) or tuple(item.name for item in chosen_items if item.name)
             self._schedule_organize_receipt(chat_id, token, "share", watch_names=watch_targets)
+        elif target_key == "adult" and self.stealth_enabled:
+            self._schedule_stealth_redact(chat_id, token, "share")
         log_event(
             self._log,
             logging.INFO,
@@ -244,17 +251,18 @@ class OpenListShareMixin:
         follow = (
             "✨ PPEEopenlist 已触发 TMDB 海报与自动整理命名"
             if target_key == "cinema"
-            else "✨ 将由 PPEEopenlist 私密片库自动扫描刮削与命名"
+            else ("✨ 已归档至 `/@space/扩展库`（稍后自动隐身脱敏）" if self.stealth_enabled else "✨ 将由 PPEEopenlist 私密片库自动扫描刮削与命名")
         )
         session.picking = False
         session.selected_ids.clear()
         head = f"{prefix_note}\n" if prefix_note else ""
+        shown_path = "/@space/扩展库" if (target_key == "adult" and self.stealth_enabled) else target_path
         session.status_note = (
-            f"{head}✅ **已秒存 {saved} 项到 `{target_path}`**\n"
+            f"{head}✅ **已秒存 {saved} 项到 `{shown_path}`**\n"
             f"{follow}\n"
             "若选错分类，可点下方 **↩️ 撤销** 立即删除或一键改存另一库。"
         )
-        return ("", render_share_card(self._ol, token, session), True)
+        return ("", render_share_card(self._ol, token, session, stealth=self.stealth_enabled), True)
 
     async def _undo_share_save(self, session: ShareSession) -> tuple[bool, str, ShareUndoRecord | None]:
         undo = session.last_save
@@ -313,6 +321,10 @@ class OpenListShareMixin:
 
         session.last_save = None
         session.organize_note = ""
+        session.redacted = False
+        session.media_path = ""
+        session.tmdb_token = ""
+        session.tmdb_candidates = ()
         log_event(
             self._log,
             logging.INFO,
@@ -341,16 +353,16 @@ class OpenListShareMixin:
 
         if act == "pk":
             session.picking = True
-            return ("进入挑文件模式", render_share_card(self._ol, token, session), False)
+            return ("进入挑文件模式", render_share_card(self._ol, token, session, stealth=self.stealth_enabled), False)
         if act == "ov":
             session.picking = False
-            return ("", render_share_card(self._ol, token, session), False)
+            return ("", render_share_card(self._ol, token, session, stealth=self.stealth_enabled), False)
         if act == "p" and len(parts) >= 3:
             session.page = max(0, int(parts[2]))
-            return ("", render_share_card(self._ol, token, session), False)
+            return ("", render_share_card(self._ol, token, session, stealth=self.stealth_enabled), False)
         if act == "all":
             session.selected_ids = {item.item_id for item in session.peek.items}
-            return (f"已选本层 {len(session.selected_ids)} 项", render_share_card(self._ol, token, session), False)
+            return (f"已选本层 {len(session.selected_ids)} 项", render_share_card(self._ol, token, session, stealth=self.stealth_enabled), False)
         if act == "t" and len(parts) >= 3:
             idx = int(parts[2])
             if 0 <= idx < len(session.peek.items):
@@ -359,7 +371,7 @@ class OpenListShareMixin:
                     session.selected_ids.discard(item_id)
                 else:
                     session.selected_ids.add(item_id)
-            return ("", render_share_card(self._ol, token, session), False)
+            return ("", render_share_card(self._ol, token, session, stealth=self.stealth_enabled), False)
         if act == "cd" and len(parts) >= 3:
             idx = int(parts[2])
             if 0 <= idx < len(session.peek.items) and session.peek.items[idx].is_dir:
@@ -374,8 +386,8 @@ class OpenListShareMixin:
                     session.status_note = ""
                 except OpenListApiError as exc:
                     session.status_note = f"⚠️ 打开目录失败：{exc}"
-                return ("", render_share_card(self._ol, token, session), True)
-            return ("", render_share_card(self._ol, token, session), False)
+                return ("", render_share_card(self._ol, token, session, stealth=self.stealth_enabled), True)
+            return ("", render_share_card(self._ol, token, session, stealth=self.stealth_enabled), False)
         if act == "up":
             if session.dir_stack:
                 session.dir_stack.pop()
@@ -388,14 +400,14 @@ class OpenListShareMixin:
                     session.status_note = ""
                 except OpenListApiError as exc:
                     session.status_note = f"⚠️ 返回失败：{exc}"
-                return ("", render_share_card(self._ol, token, session), True)
+                return ("", render_share_card(self._ol, token, session, stealth=self.stealth_enabled), True)
             session.picking = False
-            return ("", render_share_card(self._ol, token, session), False)
+            return ("", render_share_card(self._ol, token, session, stealth=self.stealth_enabled), False)
         if act == "un":
             await event.answer("↩️ 正在撤销并删除刚存入的文件…")
             _ok, msg, _prev = await self._undo_share_save(session)
             session.status_note = msg
-            return ("", render_share_card(self._ol, token, session), True)
+            return ("", render_share_card(self._ol, token, session, stealth=self.stealth_enabled), True)
         if act == "mv" and len(parts) >= 3:
             new_target = "adult" if parts[2] == "a" else "cinema"
             await event.answer(f"🔀 正在撤回并改存到 {self._ol.label_for(new_target)}…")
@@ -403,7 +415,7 @@ class OpenListShareMixin:
             ok, msg, _ = await self._undo_share_save(session)
             if not ok or prev is None:
                 session.status_note = msg
-                return ("", render_share_card(self._ol, token, session), True)
+                return ("", render_share_card(self._ol, token, session, stealth=self.stealth_enabled), True)
             by_id = {it.item_id: it for it in session.peek.items}
             items_to_save = [
                 by_id.get(item_id) or Share115Item(item_id=item_id, name=name, is_dir=False, size_bytes=0)
@@ -444,18 +456,18 @@ class OpenListShareMixin:
             return ("批量分享卡片已过期，请重发链接", None, False)
         if act == "p" and len(parts) >= 3:
             session.page = max(0, int(parts[2]))
-            return ("", render_share_batch_card(token, session), False)
+            return ("", render_share_batch_card(token, session, stealth=self.stealth_enabled), False)
         if act == "o" and len(parts) >= 3:
             idx = int(parts[2])
             if not (0 <= idx < len(session.shares)):
-                return ("条目不存在", render_share_batch_card(token, session), False)
+                return ("条目不存在", render_share_batch_card(token, session, stealth=self.stealth_enabled), False)
             await event.answer(f"正在打开 #{idx + 1} 预览…")
             await self._open_share_card(chat_id, session.shares[idx])
             return ("", None, True)
         if act in {"bc", "ba"}:
             target_key = "adult" if act == "ba" else "cinema"
             target_path = self._ol.path_for(target_key)
-            target_lbl = self._ol.label_for(target_key)
+            target_lbl = "🗂 扩展库" if (target_key == "adult" and self.stealth_enabled) else self._ol.label_for(target_key)
             await event.answer(f"⚡ 正在整批存入 {target_lbl}…")
             saved_ok, failed_cnt = 0, 0
             for share in session.shares:
@@ -479,5 +491,5 @@ class OpenListShareMixin:
                 f"✅ **整批转存完成**（{target_lbl}）：成功 {saved_ok} 条"
                 + (f"，失败/需密码 {failed_cnt} 条（可点上方序号逐条处理）" if failed_cnt else "")
             )
-            return ("", render_share_batch_card(token, session), True)
+            return ("", render_share_batch_card(token, session, stealth=self.stealth_enabled), True)
         return ("", None, False)

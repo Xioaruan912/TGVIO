@@ -1,13 +1,14 @@
 """Apple-inspired Telegram Bot UI controller for PPEEopenlist (115List) cloud workflows.
 
 Every cloud write (115 share save or magnet offline download) requires an explicit
-library choice (``🎬 影视库`` vs ``🔞 Yello/长视频`` — never writing to both) and
-immediately offers one-tap ``↩️ 撤销`` and ``🔀 撤回改存另一库`` to prevent mis-filing.
+library choice and immediately offers one-tap ``↩️ 撤销`` and ``🔀 撤回改存另一库``
+to prevent mis-filing.
 """
 
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
 import logging
 import secrets
 import time
@@ -30,7 +31,14 @@ from tgvio.domain.ppee_links import (
 )
 from tgvio.observability import log_event
 
+from .bot_ui_openlist_doctor import DoctorSession, OpenListDoctorMixin
 from .bot_ui_openlist_magnet import OpenListMagnetMixin
+from .bot_ui_openlist_media import (
+    OpenListMediaToolsMixin,
+    SubtitleSession,
+    TmdbListSession,
+    TmdbPickSession,
+)
 from .bot_ui_openlist_share import OpenListShareMixin
 from .bot_ui_openlist_views import (
     MagnetSession,
@@ -38,6 +46,7 @@ from .bot_ui_openlist_views import (
     ShareBatchSession,
     ShareSession,
     TextIntentSession,
+    mask_path,
     render_magnet_card,
     render_search_card,
     render_share_card,
@@ -49,8 +58,13 @@ _CACHE_TTL_SECONDS = 3600.0
 _CACHE_MAX_ENTRIES = 50
 
 
-class BotOpenListUI(OpenListShareMixin, OpenListMagnetMixin):
-    """In-Bot PPEEopenlist companion controller for 115 shares, magnets, and smart search."""
+class BotOpenListUI(
+    OpenListShareMixin,
+    OpenListMagnetMixin,
+    OpenListDoctorMixin,
+    OpenListMediaToolsMixin,
+):
+    """In-Bot PPEEopenlist companion controller for 115 shares, magnets, doctor, and tools."""
 
     def __init__(
         self,
@@ -58,15 +72,25 @@ class BotOpenListUI(OpenListShareMixin, OpenListMagnetMixin):
         openlist: PPEEOpenListClient,
         *,
         adult_searcher: AdultResourceSearcher | None = None,
+        stealth_fn: Callable[[], bool] | None = None,
+        stealth_redact_delay: float = 120.0,
+        offline_poll_delays: tuple[float, ...] = (25.0, 95.0),
     ) -> None:
         self._client = client
         self._ol = openlist
         self._adult_searcher = adult_searcher or AdultResourceSearcher()
+        self._stealth_fn = stealth_fn
+        self._stealth_redact_delay = max(0.01, float(stealth_redact_delay))
+        self._offline_poll_delays = tuple(offline_poll_delays)
         self._shares: dict[str, tuple[float, ShareSession]] = {}
         self._share_batches: dict[str, tuple[float, ShareBatchSession]] = {}
         self._magnets: dict[str, tuple[float, MagnetSession]] = {}
         self._searches: dict[str, tuple[float, SearchSession]] = {}
         self._intents: dict[str, tuple[float, TextIntentSession]] = {}
+        self._doctors: dict[str, tuple[float, DoctorSession]] = {}
+        self._tmdb_picks: dict[str, tuple[float, TmdbPickSession]] = {}
+        self._tmdb_lists: dict[str, tuple[float, TmdbListSession]] = {}
+        self._subtitles: dict[str, tuple[float, SubtitleSession]] = {}
         self._awaiting_search: set[int] = set()
         self._awaiting_share_pwd: dict[int, tuple[float, Share115Link]] = {}
         self._bg_tasks: set[asyncio.Task[None]] = set()
@@ -76,7 +100,10 @@ class BotOpenListUI(OpenListShareMixin, OpenListMagnetMixin):
     def openlist(self) -> PPEEOpenListClient:
         return self._ol
 
-    # ------------------------------------------------------------ cache utils
+    @property
+    def stealth_enabled(self) -> bool:
+        return bool(self._stealth_fn()) if self._stealth_fn is not None else False
+
     @staticmethod
     def _prune_and_put(store: dict[str, tuple[float, Any]], value: Any) -> str:
         now = time.monotonic()
@@ -102,8 +129,6 @@ class BotOpenListUI(OpenListShareMixin, OpenListMagnetMixin):
 
     # --------------------------------------------------------- hub & telemetry
     async def quick_status_line(self) -> str:
-        """Compact 1-line 115 Cloud summary for the Home Control Center."""
-
         try:
             st = await self._ol.stats()
         except Exception:  # noqa: BLE001
@@ -119,6 +144,7 @@ class BotOpenListUI(OpenListShareMixin, OpenListMagnetMixin):
         return f"PPEEopenlist：{health}"
 
     async def render_hub(self, note: str = "") -> tuple[str, list[list[Any]]]:
+        stealth = self.stealth_enabled
         lines = [
             "**☁️ PPEEopenlist · 115 助手**",
             "──────────────────",
@@ -141,11 +167,12 @@ class BotOpenListUI(OpenListShareMixin, OpenListMagnetMixin):
         except Exception:  # noqa: BLE001
             lines.append("站点状态：⚠️ 无法获取实时统计")
 
+        adult_lbl = "🗂 扩展片库" if stealth else "🔞 成人长视频"
         lines.extend(
             [
                 f"🎬 普通影视：`{self._ol.cinema_path}`",
-                f"🔞 成人长视频：`{self._ol.adult_path}`",
-                f"📱 短视频归档：`{self._ol.shorts_path}`",
+                f"{adult_lbl}：`{mask_path(self._ol.adult_path, stealth=stealth)}`",
+                f"📱 短视频归档：`{mask_path(self._ol.shorts_path, stealth=stealth)}`",
             ]
         )
 
@@ -169,14 +196,18 @@ class BotOpenListUI(OpenListShareMixin, OpenListMagnetMixin):
         else:
             lines.append(
                 "──────────────────\n"
-                "直接把 **115 分享 / 磁力 / 番号 (SSIS-816) / 片名** 发给我，"
-                "会弹出选择按钮由你指定存入 **影视库** 或 **Yello/长视频**（支持一键撤销防误入）。"
+                "直接把 **115 分享 / 磁力 / 关键词** 发给我，"
+                "会弹出选择按钮由你指定存入位置（支持一键撤销防误入）。"
             )
 
         buttons: list[list[Any]] = [
             [
                 Button.inline("🔍 站内找资源", b"ui:ol:f:ask"),
                 Button.inline("🧹 清 115 离线记录", b"ui:ol:clean"),
+            ],
+            [
+                Button.inline("🩺 片库体检", b"ui:ol:doc"),
+                Button.inline("🎯 待确认刮削", b"ui:ol:tm:ls"),
             ],
             [
                 Button.inline("↻ 刷新站点状态", b"ui:ol:home"),
@@ -191,8 +222,6 @@ class BotOpenListUI(OpenListShareMixin, OpenListMagnetMixin):
 
     # ------------------------------------------------------- incoming parsers
     async def handle_cloud_links(self, chat_id: int, raw_text: str) -> bool:
-        """Detect and open interactive choice cards for 115 shares and/or magnet links."""
-
         shares = parse_115_share_links(raw_text)
         magnets = parse_magnets(raw_text)
         if not shares and not magnets:
@@ -224,7 +253,7 @@ class BotOpenListUI(OpenListShareMixin, OpenListMagnetMixin):
 
         progress = await self._client.send_message(
             chat_id,
-            f"🔍 正在通过 PPEEopenlist 搜索「{short_text(clean, 30)}」…",
+            f"🔍 正在检索全网资源「{short_text(clean, 30)}」…",
             link_preview=False,
         )
         try:
@@ -237,31 +266,67 @@ class BotOpenListUI(OpenListShareMixin, OpenListMagnetMixin):
             await self._edit_or_send(chat_id, progress, "⚠️ 站内找资源暂时不可用，请稍后重试。", None)
             return
 
-        hits = [item for item in (result.get("items") or []) if isinstance(item, dict) and item.get("url")][:8]
+        hits = [item for item in (result.get("items") or []) if isinstance(item, dict) and item.get("url")][:24]
         in_lib = [item for item in (result.get("in_library") or []) if isinstance(item, dict)]
-        session = SearchSession(query=clean, hits=hits, in_library=in_lib)
+        sources = [item for item in (result.get("sources") or []) if isinstance(item, dict)]
+        session = SearchSession(query=clean, hits=hits, in_library=in_lib, sources=sources)
         token = self._prune_and_put(self._searches, session)
-        text, buttons = render_search_card(token, session)
+        text, buttons = render_search_card(token, session, stealth=self.stealth_enabled)
         await self._edit_or_send(chat_id, progress, text, buttons)
 
     async def search_adult_and_reply(self, chat_id: int, query: str, *, loading_msg: Any = None) -> None:
         clean = (query or "").strip()
         if not clean:
-            await self._client.send_message(
-                chat_id,
-                "🔞 请带上要查的**番号或关键词**（例如 `/jav SSIS-816` 或直接发 `SSIS-816`）。",
-                link_preview=False,
-            )
+            prompt = "🗂 请带上要检索的番号或演员关键词。" if self.stealth_enabled else "🔞 请带上要查的**番号或关键词**（例如 `/jav SSIS-816`）。"
+            await self._client.send_message(chat_id, prompt, link_preview=False)
             return
+        lead = "🔍 正在并发检索扩展磁力" if self.stealth_enabled else "🔞 正在并发检索私密磁力"
         progress = loading_msg or await self._client.send_message(
             chat_id,
-            f"🔞 正在并发检索 `{short_text(clean, 28)}` 磁力并核对片库…",
+            f"{lead} `{short_text(clean, 28)}`…",
             link_preview=False,
         )
+
+        # Prefer 115List's 6-engine + Japanese/Romaji expansion backend when available.
+        if hasattr(self._ol, "search_adult_resources"):
+            try:
+                res = await self._ol.search_adult_resources(clean)
+                raw_items = [it for it in (res.get("items") or []) if isinstance(it, dict) and it.get("url")]
+                if raw_items:
+                    lines: list[str] = []
+                    search_meta: dict[str, tuple[str, int]] = {}
+                    owned_hints: list[str] = []
+                    for it in raw_items[:20]:
+                        title = str(it.get("title") or "").strip()
+                        url = str(it.get("url") or "").strip()
+                        sz = str(it.get("size_str") or "").strip()
+                        if not sz and int(it.get("size") or 0) > 0:
+                            sz = fmt_bytes(int(it.get("size") or 0))
+                        mags_one = parse_magnets(url, adult_hint=True)
+                        if mags_one:
+                            ih = mags_one[0].info_hash
+                            search_meta[ih] = (str(it.get("source") or ""), int(it.get("seeders") or 0))
+                        owned = str(it.get("owned") or "").strip()
+                        if owned and owned not in owned_hints:
+                            owned_hints.append(owned)
+                        lines.append(" — ".join(p for p in (title, sz, url) if p))
+                    magnets = parse_magnets("\n".join(lines), adult_hint=True)
+                    if magnets:
+                        await self._open_magnet_card(
+                            chat_id,
+                            magnets,
+                            search_meta=search_meta,
+                            owned_override=owned_hints[:2] if owned_hints else None,
+                            edit_msg=progress,
+                        )
+                        return
+            except Exception as exc:  # noqa: BLE001 - fall back to direct AdultResourceSearcher
+                self._log.debug("115List adult search fallback: %s", exc)
+
         try:
             report = await self._adult_searcher.search(clean)
         except Exception as exc:  # noqa: BLE001
-            await self._edit_or_send(chat_id, progress, f"⚠️ 私密磁力检索失败：{exc}", None)
+            await self._edit_or_send(chat_id, progress, f"⚠️ 磁力检索失败：{exc}", None)
             return
 
         if not report.items:
@@ -279,8 +344,6 @@ class BotOpenListUI(OpenListShareMixin, OpenListMagnetMixin):
         await self._open_magnet_card(chat_id, magnets, search_meta=search_meta, edit_msg=progress)
 
     async def handle_smart_text(self, chat_id: int, raw_text: str) -> bool:
-        """Route standalone adult codes, links, or concise title queries without commands."""
-
         cid = int(chat_id)
         if await self.handle_pending_text(cid, raw_text):
             return True
@@ -310,7 +373,7 @@ class BotOpenListUI(OpenListShareMixin, OpenListMagnetMixin):
                 cinema_hints = c_res
             if isinstance(a_res, list):
                 adult_hints = a_res
-        except Exception:  # noqa: BLE001 - best-effort pre-check
+        except Exception:  # noqa: BLE001
             pass
 
         session = TextIntentSession(
@@ -319,7 +382,7 @@ class BotOpenListUI(OpenListShareMixin, OpenListMagnetMixin):
             adult_hints=tuple(adult_hints),
         )
         token = self._prune_and_put(self._intents, session)
-        text, buttons = render_text_intent_card(token, session)
+        text, buttons = render_text_intent_card(token, session, stealth=self.stealth_enabled)
         await self._client.send_message(cid, text, buttons=buttons, link_preview=False)
         return True
 
@@ -359,8 +422,6 @@ class BotOpenListUI(OpenListShareMixin, OpenListMagnetMixin):
         parts: list[str],
         event,
     ) -> tuple[str, tuple[str, list[list[Any]]] | None, bool]:
-        """Handle ``ui:ol:*`` callbacks. Returns ``(toast, optional_view, already_answered)``."""
-
         del sender_id
         if not parts or parts[0] == "home":
             return ("", await self.render_hub(), False)
@@ -387,6 +448,17 @@ class BotOpenListUI(OpenListShareMixin, OpenListMagnetMixin):
                 note = f"⚠️ 清理失败：{exc}"
             return ("", await self.render_hub(note=note), True)
 
+        if sub == "doc":
+            await event.answer("🩺 正在体检片库（零 115 损耗）…")
+            return await self.open_doctor(chat_id, edit_msg=True)
+        if sub == "d":
+            return await self._handle_doctor_action(chat_id, parts[1:], event)
+        if sub == "tm":
+            return await self._handle_tmdb_action(chat_id, parts[1:], event)
+        if sub == "sub":
+            return await self._handle_subtitle_action(chat_id, parts[1:], event)
+        if sub == "mask" and len(parts) >= 3:
+            return self._handle_stealth_mask(parts[1], parts[2])
         if sub == "f":
             return await self._handle_search_action(chat_id, parts[1:], event)
         if sub == "s":
@@ -398,6 +470,23 @@ class BotOpenListUI(OpenListShareMixin, OpenListMagnetMixin):
         if sub == "q":
             return await self._handle_intent_action(chat_id, parts[1:], event)
         return ("", None, False)
+
+    def _handle_stealth_mask(
+        self,
+        kind_code: str,
+        token: str,
+    ) -> tuple[str, tuple[str, list[list[Any]]] | None, bool]:
+        if kind_code == "s":
+            sess = self._get(self._shares, token)
+            if sess is None:
+                return ("卡片已过期", None, False)
+            sess.redacted = True
+            return ("已脱敏", render_share_card(self._ol, token, sess, stealth=True), False)
+        sess_m = self._get(self._magnets, token)
+        if sess_m is None:
+            return ("卡片已过期", None, False)
+        sess_m.redacted = True
+        return ("已脱敏", render_magnet_card(self._ol, token, sess_m, stealth=True), False)
 
     # -------------------------------------------------------- search & intent
     async def _handle_search_action(
@@ -416,7 +505,7 @@ class BotOpenListUI(OpenListShareMixin, OpenListMagnetMixin):
                 (
                     "**🔍 PPEEopenlist 站内找资源**\n──────────────────\n"
                     "直接发送要搜的**电影 / 剧集 / 番号**（也可发 `/find 片名` 或 `/jav 番号`），"
-                    "选中后再自选存入影视库或长视频。",
+                    "选中后再自选存入目标库。",
                     [[Button.inline("✕ 取消", b"ui:ol:f:can")]],
                 ),
                 False,
@@ -424,13 +513,36 @@ class BotOpenListUI(OpenListShareMixin, OpenListMagnetMixin):
         if act == "can":
             self._awaiting_search.discard(int(chat_id))
             return ("已取消", await self.render_hub(), False)
-        if act in {"op", "sv"} and len(parts) >= 3:
-            token, idx = parts[1], int(parts[2])
+        if act == "p" and len(parts) >= 3:
+            token, page = parts[1], int(parts[2])
             session: SearchSession | None = self._get(self._searches, token)
             if session is None:
                 return ("搜索结果已过期，请重新搜索", None, False)
+            session.page = max(0, page)
+            return ("", render_search_card(token, session, stealth=self.stealth_enabled), False)
+        if act == "k" and len(parts) >= 3:
+            token, fk = parts[1], parts[2]
+            session = self._get(self._searches, token)
+            if session is None:
+                return ("搜索结果已过期，请重新搜索", None, False)
+            session.kind_filter = "115" if fk == "115" else ("magnet" if fk == "mag" else "all")
+            session.page = 0
+            return ("", render_search_card(token, session, stealth=self.stealth_enabled), False)
+        if act == "ad" and len(parts) >= 2:
+            token = parts[1]
+            session = self._get(self._searches, token)
+            if session is None:
+                return ("搜索结果已过期，请重新搜索", None, False)
+            await event.answer("🔍 正在切换扩展磁力引擎搜索…")
+            await self.search_adult_and_reply(chat_id, session.query)
+            return ("", render_search_card(token, session, stealth=self.stealth_enabled), True)
+        if act in {"op", "sv"} and len(parts) >= 3:
+            token, idx = parts[1], int(parts[2])
+            session = self._get(self._searches, token)
+            if session is None:
+                return ("搜索结果已过期，请重新搜索", None, False)
             if not 0 <= idx < len(session.hits):
-                return ("条目不存在", render_search_card(token, session), False)
+                return ("条目不存在", render_search_card(token, session, stealth=self.stealth_enabled), False)
             hit = session.hits[idx]
             url = str(hit.get("url") or "").strip()
             title = str(hit.get("title") or session.query).strip()
@@ -439,8 +551,8 @@ class BotOpenListUI(OpenListShareMixin, OpenListMagnetMixin):
             if not handled:
                 session.status_note = f"⚠️ 条目 #{idx + 1} 不是有效的 115 分享或磁力链接。"
             else:
-                session.status_note = f"👇 已打开 #{idx + 1}，请在下方卡片选择存入 **影视库** 或 **Yello/长视频**。"
-            return ("", render_search_card(token, session), True)
+                session.status_note = f"👇 已打开 #{idx + 1}，请在下方卡片选择存入目标库。"
+            return ("", render_search_card(token, session, stealth=self.stealth_enabled), True)
         return ("", None, False)
 
     async def _handle_intent_action(
@@ -463,12 +575,12 @@ class BotOpenListUI(OpenListShareMixin, OpenListMagnetMixin):
             await self.search_and_reply(chat_id, session.query)
             return ("", (f"🎬 已触发影视检索：`{short_text(session.query, 32)}`", []), True)
         if act == "a":
-            await event.answer("🔞 正在搜私密磁力…")
+            await event.answer("🔍 正在搜扩展磁力…")
             await self.search_adult_and_reply(chat_id, session.query)
-            return ("", (f"🔞 已触发私密磁力检索：`{short_text(session.query, 32)}`", []), True)
+            return ("", (f"🗂 已触发扩展磁力检索：`{short_text(session.query, 32)}`", []), True)
         return ("", None, False)
 
-    # ---------------------------------------------- duplicates & organize ETA
+    # ---------------------------------------------- duplicates, receipt & stealth
     async def _check_library_duplicates(self, hint_texts: list[str]) -> list[str]:
         hint = extract_title_query_hint(hint_texts)
         if not hint:
@@ -481,8 +593,39 @@ class BotOpenListUI(OpenListShareMixin, OpenListMagnetMixin):
         try:
             res = await asyncio.wait_for(fn(hint), timeout=2.5)
             return list(res) if isinstance(res, list) else []
-        except Exception:  # noqa: BLE001 - best-effort duplicate hint
+        except Exception:  # noqa: BLE001
             return []
+
+    def _schedule_stealth_redact(self, chat_id: int, token: str, kind: str) -> None:
+        if not chat_id or not hasattr(self._client, "edit_message"):
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        task = loop.create_task(self._redact_after_delay(chat_id, token, kind))
+        self._bg_tasks.add(task)
+        task.add_done_callback(self._bg_tasks.discard)
+
+    async def _redact_after_delay(self, chat_id: int, token: str, kind: str) -> None:
+        await asyncio.sleep(self._stealth_redact_delay)
+        if not self.stealth_enabled:
+            return
+        store = self._shares if kind == "share" else self._magnets
+        session = self._get(store, token)
+        if session is None or session.redacted:
+            return
+        active_record = session.last_save if kind == "share" else session.last_submit
+        if active_record is None or active_record.target_key != "adult":
+            return
+        session.redacted = True
+        if session.message is not None:
+            text, buttons = (
+                render_share_card(self._ol, token, session, stealth=True)
+                if kind == "share"
+                else render_magnet_card(self._ol, token, session, stealth=True)
+            )
+            await self._edit_or_send(chat_id, session.message, text, buttons)
 
     def _schedule_organize_receipt(
         self,
@@ -524,7 +667,7 @@ class BotOpenListUI(OpenListShareMixin, OpenListMagnetMixin):
             if session is None:
                 return
             active_record = session.last_save if kind == "share" else session.last_submit
-            if active_record is None:
+            if active_record is None or active_record.target_key != "cinema":
                 return
             try:
                 recent = await self._ol.organize_recent()
@@ -534,6 +677,8 @@ class BotOpenListUI(OpenListShareMixin, OpenListMagnetMixin):
             if not isinstance(raw_items, list):
                 continue
             receipt = ""
+            matched_path = ""
+            needs_person = False
             for entry in raw_items:
                 if not isinstance(entry, dict):
                     continue
@@ -542,36 +687,48 @@ class BotOpenListUI(OpenListShareMixin, OpenListMagnetMixin):
                 if not any(target in low_path for target in lower_targets):
                     continue
                 done = bool(entry.get("done"))
-                status = str(entry.get("status") or entry.get("state") or "").strip()
+                why = str(entry.get("why") or "").strip().lower()
+                need = str(entry.get("need") or "").strip()
                 leaf = short_text(path_val.rsplit("/", 1)[-1], 28)
-                if done or any(k in status.lower() for k in ("done", "ok", "完成", "已自动整理")):
+                matched_path = path_val
+                if done:
                     receipt = f"🎬 **整理回执**：✅ 已 TMDB 刮削整理 → `{leaf}`"
+                    session.media_path = path_val
                     break
-                if any(k in status.lower() for k in ("confirm", "manual", "待确认", "fail", "error", "失败")):
-                    receipt = f"🎬 **整理回执**：⏳ {status or '待人工确认'} → `{leaf}`"
+                if why == "person" or need:
+                    needs_person = True
+                    receipt = f"🎯 **整理待确认**：`{leaf}` 需要点选 TMDB 匹配（点下方候选直接完成）"
+                    break
+                if why in {"error", "giveup"}:
+                    receipt = f"⚠️ **整理未完成**：`{leaf}`（{why}）"
                     break
             if receipt:
                 session.organize_note = receipt
+                if needs_person and matched_path:
+                    ptok, cands = await self._prepare_tmdb_candidates(matched_path)
+                    session.tmdb_token = ptok
+                    session.tmdb_candidates = cands
                 if session.message is not None:
                     text, buttons = (
-                        render_share_card(self._ol, token, session)
+                        render_share_card(self._ol, token, session, stealth=self.stealth_enabled)
                         if kind == "share"
-                        else render_magnet_card(self._ol, token, session)
+                        else render_magnet_card(self._ol, token, session, stealth=self.stealth_enabled)
                     )
                     await self._edit_or_send(chat_id, session.message, text, buttons)
                 return
 
-    async def _edit_or_send(self, chat_id: int, message, text: str, buttons) -> None:
+    async def _edit_or_send(self, chat_id: int, message, text: str, buttons):
+        clean_btns = buttons if buttons else None
         if message is not None and hasattr(self._client, "edit_message"):
             try:
                 await self._client.edit_message(
                     chat_id,
                     getattr(message, "id", message),
                     text,
-                    buttons=buttons,
+                    buttons=clean_btns,
                     link_preview=False,
                 )
-                return
+                return message
             except Exception:  # noqa: BLE001
                 pass
-        await self._client.send_message(chat_id, text, buttons=buttons, link_preview=False)
+        return await self._client.send_message(chat_id, text, buttons=clean_btns, link_preview=False)

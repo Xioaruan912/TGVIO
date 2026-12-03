@@ -33,6 +33,7 @@ class OpenListMagnetMixin:
         magnets: list[ParsedMagnet],
         *,
         search_meta: dict[str, tuple[str, int]] | None = None,
+        owned_override: list[str] | None = None,
         edit_msg: Any = None,
     ) -> None:
         adult_count = sum(1 for item in magnets if item.is_adult)
@@ -44,18 +45,19 @@ class OpenListMagnetMixin:
             selected = set(range(min(len(magnets), 20)))
         else:
             selected = {0}
-        owned_hints = await self._check_library_duplicates([m.title for m in magnets[:6]])
+        owned_hints = list(owned_override) if owned_override is not None else await self._check_library_duplicates([m.title for m in magnets[:6]])
         session = MagnetSession(
             magnets=magnets[:20],
             recommended=recommended,
             selected=selected,
             owned_hints=tuple(owned_hints),
             search_meta=dict(search_meta or {}),
+            chat_id=int(chat_id),
             message=edit_msg,
         )
         token = self._prune_and_put(self._magnets, session)
-        text, buttons = render_magnet_card(self._ol, token, session)
-        await self._edit_or_send(chat_id, edit_msg, text, buttons)
+        text, buttons = render_magnet_card(self._ol, token, session, stealth=self.stealth_enabled)
+        session.message = await self._edit_or_send(chat_id, edit_msg, text, buttons)
 
     async def _execute_magnet_submit(
         self,
@@ -157,9 +159,18 @@ class OpenListMagnetMixin:
             info_hashes=chosen_hashes,
         )
         session.organize_note = "⏳ 等待 115 离线与 TMDB 整理结果…" if target_key == "cinema" else ""
+        session.offline_note = ""
+        session.dead_seed = False
+        session.redacted = False
+        session.media_path = ""
+        session.tmdb_token = ""
+        session.tmdb_candidates = ()
+        self._schedule_offline_monitor(chat_id, token)
         if target_key == "cinema":
             watch_names = tuple(p for p in (res.folder_created, suggest_cinema_folder(chosen[0].title)) if p)
             self._schedule_organize_receipt(chat_id, token, "magnet", watch_names=watch_names)
+        elif target_key == "adult" and self.stealth_enabled:
+            self._schedule_stealth_redact(chat_id, token, "magnet")
 
         log_event(
             self._log,
@@ -173,15 +184,16 @@ class OpenListMagnetMixin:
         tail = (
             "✨ 115 云端离线完成后，PPEEopenlist 将自动 TMDB 整理命名与配海报"
             if target_key == "cinema"
-            else "✨ 115 云端离线完成后，将自动进入私密片库刮削封面与番号命名"
+            else ("✨ 已归档至 `/@space/扩展库`（稍后自动隐身脱敏）" if self.stealth_enabled else "✨ 115 云端离线完成后，将自动进入私密片库刮削封面与番号命名")
         )
         head = f"{prefix_note}\n" if prefix_note else ""
+        shown_path = "/@space/扩展库" if (target_key == "adult" and self.stealth_enabled) else res.target_path
         session.status_note = (
             f"{head}✅ **已提交 {res.submitted} 条离线（{res.tool}）**\n"
-            f"路径：`{res.target_path}`\n{tail}\n"
+            f"路径：`{shown_path}`\n{tail}\n"
             "若选错分类，可点下方 **↩️ 撤销** 删除本次目录并精准撤回对应任务，或一键改投另一库。"
         )
-        return ("", render_magnet_card(self._ol, token, session), True)
+        return ("", render_magnet_card(self._ol, token, session, stealth=self.stealth_enabled), True)
 
     async def _undo_magnet_submit(self, session: MagnetSession) -> tuple[bool, str, MagnetUndoRecord | None]:
         undo = session.last_submit
@@ -223,6 +235,12 @@ class OpenListMagnetMixin:
 
         session.last_submit = None
         session.organize_note = ""
+        session.offline_note = ""
+        session.dead_seed = False
+        session.redacted = False
+        session.media_path = ""
+        session.tmdb_token = ""
+        session.tmdb_candidates = ()
         log_event(
             self._log,
             logging.INFO,
@@ -263,15 +281,37 @@ class OpenListMagnetMixin:
                     session.selected.discard(idx)
                 else:
                     session.selected.add(idx)
-            return ("", render_magnet_card(self._ol, token, session), False)
+            return ("", render_magnet_card(self._ol, token, session, stealth=self.stealth_enabled), False)
         if act == "all":
             session.selected = set(range(len(session.magnets)))
-            return (f"已全选 {len(session.selected)} 条", render_magnet_card(self._ol, token, session), False)
+            return (f"已全选 {len(session.selected)} 条", render_magnet_card(self._ol, token, session, stealth=self.stealth_enabled), False)
         if act == "un":
             await event.answer("↩️ 正在撤销本次离线并清理目录…")
             _ok, msg, _prev = await self._undo_magnet_submit(session)
             session.status_note = msg
-            return ("", render_magnet_card(self._ol, token, session), True)
+            return ("", render_magnet_card(self._ol, token, session, stealth=self.stealth_enabled), True)
+        if act == "sw" and len(parts) >= 3:
+            if len(session.magnets) <= 1:
+                return ("暂无其他候选磁力源", render_magnet_card(self._ol, token, session, stealth=self.stealth_enabled), False)
+            cur_max = max(session.selected) if session.selected else 0
+            next_idx = (cur_max + 1) % len(session.magnets)
+            await event.answer(f"🔄 正在撤回死种并切换至 #{next_idx + 1}…")
+            ok, msg, _prev = await self._undo_magnet_submit(session)
+            if not ok:
+                session.status_note = msg
+                return ("", render_magnet_card(self._ol, token, session, stealth=self.stealth_enabled), True)
+            session.selected = {next_idx}
+            return await self._execute_magnet_submit(
+                chat_id,
+                session,
+                token,
+                parts[2],
+                [session.magnets[next_idx]],
+                event,
+                clean_first=False,
+                already_answered=True,
+                prefix_note=f"🔄 已撤回死种并切换候选 #{next_idx + 1}",
+            )
         if act == "mv" and len(parts) >= 3:
             new_code = parts[2]
             new_label = self._ol.label_for("adult" if new_code == "a" else "cinema")
@@ -280,7 +320,7 @@ class OpenListMagnetMixin:
             ok, msg, _ = await self._undo_magnet_submit(session)
             if not ok or prev is None:
                 session.status_note = msg
-                return ("", render_magnet_card(self._ol, token, session), True)
+                return ("", render_magnet_card(self._ol, token, session, stealth=self.stealth_enabled), True)
             chosen = [session.magnets[i] for i in sorted(session.selected) if 0 <= i < len(session.magnets)]
             if not chosen:
                 chosen = session.magnets[:1]
@@ -298,7 +338,7 @@ class OpenListMagnetMixin:
         if act in {"go", "cl"} and len(parts) >= 3:
             chosen = [session.magnets[i] for i in sorted(session.selected) if 0 <= i < len(session.magnets)]
             if not chosen:
-                return ("请至少选择 1 条磁力链接", render_magnet_card(self._ol, token, session), False)
+                return ("请至少选择 1 条磁力链接", render_magnet_card(self._ol, token, session, stealth=self.stealth_enabled), False)
             return await self._execute_magnet_submit(
                 chat_id,
                 session,

@@ -16,6 +16,29 @@ from tgvio.domain.ppee_links import ParsedMagnet, parse_adult_code, parse_magnet
 
 _DTD_RE = re.compile(r"<!(?:DOCTYPE|ENTITY)\b", re.IGNORECASE)
 _INFO_HASH_HEX_RE = re.compile(r"^[0-9a-f]{40}$", re.IGNORECASE)
+_ZH_TO_JP_MAP = str.maketrans({
+    "亚": "亜", "枫": "楓", "结": "結", "樱": "桜", "纱": "紗",
+    "仓": "倉", "桥": "橋", "泽": "沢", "咲": "咲", "爱": "愛",
+    "铃": "鈴", "菜": "菜", "遥": "遥", "丽": "麗", "奈": "奈",
+    "绮": "綺", "罗": "羅", "优": "優", "绘": "絵", "华": "華",
+    "梦": "夢", "叶": "葉", "蓝": "藍", "凪": "凪", "凉": "涼",
+    "真": "真", "希": "希", "彩": "彩", "咲": "咲", "实": "実",
+    "凛": "凛", "渚": "渚", "葵": "葵", "雏": "雛", "音": "音",
+    "羽": "羽", "美": "美", "咲": "咲", "圣": "聖", "莉": "莉",
+})
+_ZH_PHRASE_REPLACEMENTS = (
+    ("咏美", "えいみ"),
+    ("三上悠亚", "三上悠亜"),
+    ("枫可怜", "楓カレン"),
+    ("明里䌷", "明里つむぎ"),
+    ("明里紬", "明里つむぎ"),
+    ("桥本有菜", "橋本ありな"),
+    ("新有菜", "新ありな"),
+    ("相泽南", "相沢みなみ"),
+    ("桃乃木香奈", "桃乃木かな"),
+    ("深田咏美", "深田えいみ"),
+    ("河北彩花", "河北彩伽"),
+)
 _USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
@@ -197,24 +220,40 @@ class AdultResourceSearcher:
         if not search_term:
             return AdultSearchReport(query="", code="", items=(), source_counts={}, errors=())
 
+        alt_term = ""
+        if not code:
+            for zh, jp in _ZH_PHRASE_REPLACEMENTS:
+                if zh in search_term:
+                    alt_term = search_term.replace(zh, jp)
+                    break
+            if not alt_term:
+                translated = search_term.translate(_ZH_TO_JP_MAP)
+                if translated != search_term:
+                    alt_term = translated
+
         timeout = aiohttp.ClientTimeout(total=self._timeout)
         headers = {"User-Agent": _USER_AGENT}
         async with aiohttp.ClientSession(timeout=timeout, headers=headers) as session:
-            sukebei_task = self._fetch_sukebei(session, search_term)
-            knaben_task = self._fetch_knaben(session, search_term)
-            sukebei_res, knaben_res = await asyncio.gather(
-                sukebei_task, knaben_task, return_exceptions=True
-            )
+            coros = [
+                self._fetch_sukebei(session, search_term),
+                self._fetch_knaben(session, search_term),
+            ]
+            labels = ["Sukebei", "Knaben"]
+            if alt_term and alt_term != search_term:
+                coros.append(self._fetch_sukebei(session, alt_term))
+                labels.append("Sukebei-JP")
+            results = await asyncio.gather(*coros, return_exceptions=True)
 
         raw_rows: list[dict[str, object]] = []
         counts: dict[str, int] = {}
         errors: list[str] = []
-        for label, result in (("Sukebei", sukebei_res), ("Knaben", knaben_res)):
+        for label, result in zip(labels, results):
             if isinstance(result, Exception):
                 errors.append(f"{label}: {result}")
                 self._log.warning("adult search %s failed: %s", label, result)
             elif isinstance(result, list):
-                counts[label] = len(result)
+                key = "Sukebei" if label.startswith("Sukebei") else label
+                counts[key] = counts.get(key, 0) + len(result)
                 raw_rows.extend(result)
 
         ranked = merge_and_rank_adult_rows(raw_rows, limit=limit)

@@ -61,7 +61,7 @@ ARCHIVE_LABELS = {
     ArchivePackageState.CANCELLED: "已取消",
 }
 SPOILER_MODES = (SpoilerMode.SOURCE, SpoilerMode.ALWAYS_SPOILER, SpoilerMode.ALWAYS_NORMAL)
-SETTING_FLAGS = ("alerts_enabled", "daily_cleanup_enabled")
+SETTING_FLAGS = ("alerts_enabled", "daily_cleanup_enabled", "stealth_mode")
 JOB_FILTERS = (JobListFilter.RUNNING, JobListFilter.FAILED, JobListFilter.COMPLETED, JobListFilter.HISTORY)
 _RESUMABLE = (
     JobState.RECEIVED,
