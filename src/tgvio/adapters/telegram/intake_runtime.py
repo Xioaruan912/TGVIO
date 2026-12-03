@@ -13,7 +13,9 @@ from __future__ import annotations
 import asyncio
 from dataclasses import dataclass, field
 import logging
-from typing import Iterable
+import secrets
+import time
+from typing import Any, Iterable
 
 from telethon import TelegramClient, events
 from telethon.tl import functions, types
@@ -21,6 +23,7 @@ from telethon.tl import functions, types
 from tgvio.adapters.telegram.bot_ui import (
     BTN_BEGIN,
     BTN_END,
+    BTN_FIND,
     BTN_HOME,
     BTN_JOBS,
     BTN_PICK,
@@ -77,6 +80,7 @@ class TelethonIntakeRuntime(IntakeMediaMixin, IntakeManualMixin):
         self._manual_collections: dict[tuple[int, int], _ManualCollection] = {}
         self._manual_ack_tasks: set[asyncio.Task] = set()
         self._unbegun_notice_at: dict[tuple[int, int], float] = {}
+        self._quick_media_batches: dict[str, tuple[float, int, int, list[IncomingMedia]]] = {}
         self._semaphore = asyncio.Semaphore(settings.worker_concurrency)
         self._repository = getattr(processor, "repository", None)
         self._dispatcher = (
@@ -105,17 +109,12 @@ class TelethonIntakeRuntime(IntakeMediaMixin, IntakeManualMixin):
             await self._client(functions.bots.SetBotCommandsRequest(
                 scope=types.BotCommandScopeDefault(), lang_code="",
                 commands=[
-                    types.BotCommand(command="start", description="打开 PPEEopenlist 助手控制台与快捷栏"),
-                    types.BotCommand(command="115", description="PPEEopenlist 115 助手（分享秒存、磁力离线、空间状态）"),
-                    types.BotCommand(command="find", description="站内找资源（PanSou 115 + BT 搜片并一键入影视库）"),
+                    types.BotCommand(command="start", description="打开 115 助手控制台与底栏"),
+                    types.BotCommand(command="115", description="PPEEopenlist 115 分享 / 磁力 / 状态"),
+                    types.BotCommand(command="find", description="找资源（片名 / 番号搜 115 + BT 磁力）"),
                     types.BotCommand(command="pick", description="挑选禁转频道短视频 → 归档 Yello/短视频"),
-                    types.BotCommand(command="dl", description="抖音/小红书/B站/X/TikTok/YT 无水印直下"),
-                    types.BotCommand(command="douyin", description="抖音与多平台无水印解析直下（直接发链接即可）"),
-                    types.BotCommand(command="begin", description="开始手动收集短视频与链接（重启不丢）"),
-                    types.BotCommand(command="end", description="结束收集并发布+存网盘（加 archive 仅存网盘）"),
-                    types.BotCommand(command="end_archive", description="结束收集并仅归档到网盘（不发频道）"),
-                    types.BotCommand(command="jobs", description="查看任务队列与一键重试"),
-                    types.BotCommand(command="status", description="查看当前收集与队列状态"),
+                    types.BotCommand(command="begin", description="手动多条合并收集（完后点结束）"),
+                    types.BotCommand(command="jobs", description="查看下载上传队列与一键重试"),
                 ],
             ))
             await self._client(functions.bots.SetBotMenuButtonRequest(
@@ -126,6 +125,8 @@ class TelethonIntakeRuntime(IntakeMediaMixin, IntakeManualMixin):
 
     def attach_ui(self, ui) -> None:
         self._ui = ui
+        if hasattr(ui, "bind_quick_media_handler"):
+            ui.bind_quick_media_handler(self.handle_quick_media_action)
         tracker = getattr(ui, "live_tracker", None)
         if tracker is not None:
             self._live_tracker = tracker
@@ -197,11 +198,13 @@ class TelethonIntakeRuntime(IntakeMediaMixin, IntakeManualMixin):
         sender_id = int(event.sender_id)
         raw_text = (event.raw_text or "").strip()
         cloud_text = self._extract_cloud_text(event.message, raw_text)
-        if raw_text in {BTN_BEGIN, BTN_END, BTN_PICK, BTN_JOBS, BTN_HOME}:
+        if raw_text in {BTN_BEGIN, BTN_END, BTN_FIND, BTN_PICK, BTN_JOBS, BTN_HOME}:
             if raw_text == BTN_BEGIN:
                 await self._begin_collection(chat_id, sender_id)
             elif raw_text == BTN_END:
                 await self._end_collection(chat_id, sender_id, archive_only=False)
+            elif raw_text == BTN_FIND and self._ui is not None:
+                await self._ui.send_openlist_hub(chat_id)
             elif raw_text == BTN_PICK and self._ui is not None:
                 await self._ui.send_picker(chat_id, sender_id)
             elif raw_text == BTN_JOBS and self._ui is not None:
@@ -242,6 +245,12 @@ class TelethonIntakeRuntime(IntakeMediaMixin, IntakeManualMixin):
                 else:
                     query = raw_text[len(parts[0]) :].strip()
                     await self._ui.search_openlist(chat_id, query)
+            elif cmd == "/jav":
+                if self._ui is None or not hasattr(self._ui, "search_adult_openlist"):
+                    await self._safe_send(chat_id, "私密磁力检索尚未就绪。")
+                else:
+                    query = raw_text[len(parts[0]) :].strip()
+                    await self._ui.search_adult_openlist(chat_id, query)
             elif cmd in {"/douyin", "/dl"}:
                 if self._ui is None:
                     await self._safe_send(chat_id, "视频无水印解析功能尚未就绪。")
@@ -285,7 +294,7 @@ class TelethonIntakeRuntime(IntakeMediaMixin, IntakeManualMixin):
         incoming = self._from_message(event.message, chat_id)
         if incoming is not None:
             if collection is None:
-                await self._notify_unbegun(chat_id, sender_id)
+                await self._offer_unbegun_media(chat_id, sender_id, [incoming])
                 return
             await self._collect_manual(collection, [incoming])
             return
@@ -342,6 +351,9 @@ class TelethonIntakeRuntime(IntakeMediaMixin, IntakeManualMixin):
                 await self._persist_manual_collection(key)
                 self._schedule_collection_ack(key, collection)
                 return
+            if self._ui is not None and hasattr(self._ui, "handle_smart_text"):
+                if await self._ui.handle_smart_text(chat_id, raw_text):
+                    return
             await self._safe_send(
                 chat_id,
                 self._console_text("请先发送 /begin 开始手动收集，再转发视频、图片或链接，完成后发送 /end 提交。"),
@@ -373,7 +385,7 @@ class TelethonIntakeRuntime(IntakeMediaMixin, IntakeManualMixin):
                 if album_cloud and has_ppee_cloud_links(album_cloud):
                     if await self._ui.handle_cloud_links(chat_id, album_cloud):
                         return
-            await self._notify_unbegun(chat_id, sender_id)
+            await self._offer_unbegun_media(chat_id, sender_id, media)
             return
         await self._collect_manual(collection, media)
 
@@ -626,3 +638,59 @@ class TelethonIntakeRuntime(IntakeMediaMixin, IntakeManualMixin):
             log_event(self._log, logging.WARNING, "telegram.send.failed", "Failed to send a message",
                       exception_type=type(exc).__name__)
             return None
+
+    async def _offer_unbegun_media(
+        self,
+        chat_id: int,
+        sender_id: int,
+        media: list[IncomingMedia],
+    ) -> None:
+        if self._ui is not None and hasattr(self._ui, "offer_quick_media") and media:
+            now = time.monotonic()
+            expired = [k for k, (ts, _, _, _) in self._quick_media_batches.items() if now - ts > 3600.0]
+            for k in expired:
+                self._quick_media_batches.pop(k, None)
+            while len(self._quick_media_batches) >= 50:
+                oldest = min(self._quick_media_batches, key=lambda k: self._quick_media_batches[k][0])
+                self._quick_media_batches.pop(oldest, None)
+            token = secrets.token_hex(4)
+            self._quick_media_batches[token] = (now, int(chat_id), int(sender_id), list(media))
+            await self._ui.offer_quick_media(int(chat_id), token, len(media))
+            return
+        await self._notify_unbegun(chat_id, sender_id)
+
+    async def handle_quick_media_action(
+        self,
+        chat_id: int,
+        sender_id: int,
+        act: str,
+        token: str,
+    ) -> tuple[str, tuple[str, list[list[Any]]] | None]:
+        entry = self._quick_media_batches.pop(token, None)
+        if entry is None or (time.monotonic() - entry[0] > 3600.0):
+            return ("快捷卡片已过期，请重发媒体", ("⚠️ 该快捷操作卡片已过期，请重新转发媒体。", []))
+        _ts, stored_chat, stored_sender, batch = entry
+        if act == "ign":
+            return ("已忽略", ("已忽略本次转发的媒体。", []))
+        if act == "col":
+            key = (stored_chat or int(chat_id), stored_sender or int(sender_id))
+            collection = self._manual_collections.get(key)
+            if collection is None:
+                await self._begin_collection(key[0], key[1])
+                collection = self._manual_collections.get(key)
+            if collection is None:
+                return ("无法进入收集模式", ("⚠️ 启动 `/begin` 收集失败，请手动输入 `/begin`。", []))
+            await self._collect_manual(collection, batch)
+            return ("已加入收集草稿", (f"📥 已将 {len(batch)} 个媒体转入 `/begin` 草稿，可继续转发或点结束。", []))
+        if act in {"pub", "arc"}:
+            archive_only = act == "arc"
+            policy_extra = {"archive_only": True} if archive_only else None
+            await self._accept_and_schedule(
+                stored_chat or int(chat_id),
+                stored_sender or int(sender_id),
+                batch,
+                policy_extra=policy_extra,
+            )
+            label = "☁️ 仅存短视频网盘" if archive_only else "📤 发频道 + 存短视频网盘"
+            return ("已提交任务", (f"✅ 已提交 {len(batch)} 个媒体（{label}）。", []))
+        return ("未识别的操作", None)

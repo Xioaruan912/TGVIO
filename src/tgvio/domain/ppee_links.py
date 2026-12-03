@@ -332,7 +332,7 @@ def _describe_tags_and_score(title: str, extra: str, *, is_adult: bool) -> tuple
     return (tuple(dict.fromkeys(tags)), score)
 
 
-def parse_magnets(text: str | None) -> list[ParsedMagnet]:
+def parse_magnets(text: str | None, *, adult_hint: bool = False) -> list[ParsedMagnet]:
     """Extract, classify, deduplicate, and rank all magnet links in pasted text."""
 
     raw = (text or "").strip()
@@ -371,7 +371,7 @@ def parse_magnets(text: str | None) -> list[ParsedMagnet]:
             size_bytes = parse_size_bytes(extra) or parse_size_bytes(title)
 
         code, _adult_tags = parse_adult_code(f"{title} {extra}")
-        adult = bool(code) or is_adult_content(f"{title} {extra}")
+        adult = bool(adult_hint or code or is_adult_content(f"{title} {extra}"))
         tags, score = _describe_tags_and_score(title, extra, is_adult=adult)
         seen[info_hash] = ParsedMagnet(
             url=url,
@@ -420,3 +420,69 @@ def has_ppee_cloud_links(text: str | None) -> bool:
     """Return True if ``text`` contains any 115 share link or magnet link."""
 
     return bool(parse_115_share_links(text) or parse_magnets(text))
+
+
+_URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
+_VIDEO_EXT_RE = re.compile(r"\.(?:mp4|mkv|avi|mov|wmv|flv|ts|m2ts|iso|rmvb|webm|m4v)$", re.IGNORECASE)
+_QUERY_NOISE_RE = re.compile(
+    r"\[[^\]]*\]|\([^)]*\)|"
+    r"\b(?:2160p|1080[pi]|720p|480p|4k|uhd|hdr10\+?|hdr|dv|x264|x265|h\.?264|h\.?265|hevc|avc|web-?dl|webrip|bluray|blu-?ray|remux|aac|dts(?:-hd)?|ac3|ddp\d*(?:\.\d)?|atmos|flac)\b|"
+    r"中字|中文字幕|简中|繁中|简繁|双语|国语|粤语|破解|无码|有码|流出",
+    re.IGNORECASE,
+)
+
+
+def is_standalone_adult_query(text: str | None) -> tuple[str, tuple[str, ...]]:
+    """Detect whether a short message is a standalone JAV/FC2 code lookup query.
+
+    Returns ``(code, tags)`` when the text has no links, is reasonably short
+    (<= 48 chars, <= 5 whitespace tokens), and consists essentially of one
+    recognized adult code plus optional release/quality tags.
+    """
+
+    raw = _INVISIBLE_RE.sub("", text or "").strip()
+    if not raw or len(raw) > 48 or "\n" in raw:
+        return ("", ())
+    if _URL_RE.search(raw) or has_ppee_cloud_links(raw):
+        return ("", ())
+    if len(raw.split()) > 5:
+        return ("", ())
+    code, tags = parse_adult_code(raw)
+    if not code:
+        return ("", ())
+    residual = _CODE_NOISE_RE.sub(" ", raw)
+    # Strip matched standard or FC2 code from residual check.
+    residual = re.sub(re.escape(code), " ", residual, count=1, flags=re.IGNORECASE)
+    if code.startswith("FC2-PPV-"):
+        num = code.rsplit("-", 1)[-1]
+        residual = re.sub(rf"fc2(?:\s*[-_ ]?\s*ppv)?\s*[-_ ]?\s*{re.escape(num)}", " ", residual, flags=re.IGNORECASE)
+    elif "-" in code:
+        prefix, digits = code.split("-", 1)
+        residual = re.sub(rf"{re.escape(prefix)}\s*[-_ ]?\s*0*{re.escape(digits.lstrip('0') or digits)}", " ", residual, flags=re.IGNORECASE)
+    residual = _QUERY_NOISE_RE.sub(" ", residual)
+    residual = re.sub(r"[\s\-_.,:：|/\\!！?？~`]+", "", residual)
+    if len(residual) > 8:
+        return ("", ())
+    return (code, tags)
+
+
+def extract_title_query_hint(texts: list[str] | tuple[str, ...]) -> str:
+    """Extract a concise search hint (adult code or cleaned title) for duplicate checks."""
+
+    clean_texts = [str(t or "").strip() for t in texts if str(t or "").strip()]
+    if not clean_texts:
+        return ""
+    for item in clean_texts:
+        code, _tags = parse_adult_code(item)
+        if code:
+            return code
+    sample = clean_texts[0].splitlines()[0].strip()
+    sample = _VIDEO_EXT_RE.sub("", sample)
+    sample = _QUERY_NOISE_RE.sub(" ", sample)
+    sample = re.sub(r"[\s._-]+(?:19\d{2}|20\d{2})(?=[\s._-]|$)", " ", sample)
+    cleaned = suggest_cinema_folder(sample)
+    if len(cleaned) < 2:
+        return ""
+    if len(cleaned) > 36:
+        cleaned = cleaned[:36].strip(" ._-")
+    return cleaned

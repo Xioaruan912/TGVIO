@@ -5,6 +5,13 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
+from tgvio.adapters.adult_search import (
+    AdultMagnetResult,
+    AdultSearchReport,
+    _extract_raw_rows_from_knaben,
+    _extract_raw_rows_from_nyaa_rss,
+    merge_and_rank_adult_rows,
+)
 from tgvio.adapters.openlist_client import (
     OfflineSubmitResult,
     OpenListApiError,
@@ -14,14 +21,16 @@ from tgvio.adapters.openlist_client import (
     hash_openlist_password,
     translate_openlist_error,
 )
-from tgvio.adapters.telegram.bot_ui import BotUIRouter
+from tgvio.adapters.telegram.bot_ui import BTN_FIND, BotUIRouter, reply_keyboard
 from tgvio.adapters.telegram.bot_ui_openlist import BotOpenListUI
 from tgvio.adapters.telegram.intake_runtime import TelethonIntakeRuntime
 from tgvio.config import Settings
 from tgvio.domain.ppee_links import (
     extract_share_password_reply,
+    extract_title_query_hint,
     has_ppee_cloud_links,
     is_adult_content,
+    is_standalone_adult_query,
     parse_115_share_links,
     parse_adult_code,
     parse_magnets,
@@ -510,6 +519,286 @@ class BotOpenListUITests(unittest.IsolatedAsyncioTestCase):
         await runtime._on_message(event)
         self.assertEqual(len(cloud_calls), 1)
         self.assertEqual(sent_texts, [])
+
+    def test_standalone_adult_query_and_title_hint(self) -> None:
+        self.assertEqual(is_standalone_adult_query("SSIS-816"), ("SSIS-816", ()))
+        self.assertEqual(is_standalone_adult_query("fc2-ppv-4512345 中字 4K"), ("FC2-PPV-4512345", ("中字", "4K")))
+        self.assertEqual(is_standalone_adult_query("https://115.com/s/sw123?password=ab12"), ("", ()))
+        self.assertEqual(is_standalone_adult_query("今天刚看到 SSIS-816 在讲什么故事来着"), ("", ()))
+        self.assertEqual(is_standalone_adult_query("沙丘2"), ("", ()))
+        self.assertEqual(extract_title_query_hint(["沙丘2.2024.2160p.WEB-DL.mkv"]), "沙丘2")
+        self.assertEqual(extract_title_query_hint(["[中字] SSIS-816.mp4"]), "SSIS-816")
+
+    def test_adult_searcher_merge_and_rank_sukebei_and_knaben(self) -> None:
+        h1 = "0123456789abcdef0123456789abcdef01234567"
+        h2 = "fedcba9876543210fedcba9876543210fedcba98"
+        rss_xml = f"""<?xml version="1.0" encoding="UTF-8"?>
+        <rss version="2.0" xmlns:nyaa="https://sukebei.nyaa.si/xmlns/nyaa">
+          <channel>
+            <item>
+              <title>SSIS-816 1080p RAW</title>
+              <nyaa:infoHash>{h1}</nyaa:infoHash>
+              <nyaa:size>5.2 GiB</nyaa:size>
+              <nyaa:seeders>32</nyaa:seeders>
+            </item>
+            <item>
+              <title>SSIS-816-C 中字 4K</title>
+              <nyaa:infoHash>{h2}</nyaa:infoHash>
+              <nyaa:size>7.8 GiB</nyaa:size>
+              <nyaa:seeders>88</nyaa:seeders>
+            </item>
+          </channel>
+        </rss>""".encode("utf-8")
+        knaben_json = f'{{"hits":[{{"title":"SSIS-816-C 中字 4K","hash":"{h2}","bytes":8375186227,"liveSeeders":120}}]}}'.encode("utf-8")
+        rows = _extract_raw_rows_from_nyaa_rss(rss_xml) + _extract_raw_rows_from_knaben(knaben_json)
+        ranked = merge_and_rank_adult_rows(rows)
+        self.assertEqual(len(ranked), 2)
+        self.assertEqual(ranked[0].magnet.info_hash, h2)
+        self.assertEqual(ranked[0].source, "Knaben")
+        self.assertEqual(ranked[0].seeders, 120)
+        self.assertIn("中字", ranked[0].magnet.tags)
+
+    async def test_exact_names_undo_duplicate_warning_and_targeted_hash_clean(self) -> None:
+        calls: list[tuple] = []
+
+        class FakeOpenList:
+            cinema_path = "/115/影视库"
+            adult_path = "/115/Yello/长视频"
+            shorts_path = "/115/Yello/短视频"
+
+            def path_for(self, key: str) -> str:
+                return self.adult_path if key == "adult" else self.cinema_path
+
+            def label_for(self, key: str) -> str:
+                return "🔞 Yello/长视频" if key == "adult" else "🎬 影视库"
+
+            def invalidate_adult_cache(self) -> None:
+                calls.append(("invalidate_adult_cache",))
+
+            async def check_adult_owned(self, query: str) -> list[str]:
+                return [f"{query} [已有]"]
+
+            async def peek_115_share(self, link: str, *, path: str | None = None, dir_id: str = ""):
+                del link, path, dir_id
+                return Share115Peek(
+                    code="swadult1",
+                    password="",
+                    title="SSIS-816 中字合集",
+                    count=1,
+                    items=(Share115Item("id1", "SSIS-816-C.mp4", False, 3 * 1024**3),),
+                )
+
+            async def save_115_share_with_names(self, link: str, *, path: str, ids: list[str], dir_id: str = ""):
+                del link, ids, dir_id
+                calls.append(("save_with_names", path))
+                return (1, ["[中字] SSIS-816-C.mp4"], False)
+
+            async def remove(self, parent_dir: str, names: list[str]):
+                calls.append(("remove", parent_dir, list(names)))
+
+            async def submit_offline(self, path: str, urls: list[str], *, create_folder_name: str = "", mark_organize: bool = False):
+                del urls
+                return OfflineSubmitResult(
+                    target_path=f"{path}/{create_folder_name}" if create_folder_name else path,
+                    tool="115 Cloud",
+                    submitted=1,
+                    shares=0,
+                    folder_created=create_folder_name,
+                    marked_organize=mark_organize,
+                )
+
+            async def clean_115_offline(self, *, all_tasks: bool = False, hashes=()):
+                calls.append(("clean_offline", all_tasks, list(hashes)))
+                return {"removed": len(hashes)}
+
+        edits: list[tuple[str, list]] = []
+
+        class FakeClient:
+            async def send_message(self, chat_id, text, *, buttons=None, link_preview=False):
+                del chat_id, text, buttons, link_preview
+                return SimpleNamespace(id=801)
+
+            async def edit_message(self, chat_id, msg_id, text, *, buttons=None, link_preview=False):
+                del chat_id, msg_id, link_preview
+                edits.append((text, buttons or []))
+
+        class FakeEvent:
+            async def answer(self, text=""):
+                del text
+
+            async def edit(self, text, buttons=None, link_preview=False):
+                del link_preview
+                edits.append((text, buttons or []))
+
+        ui = BotOpenListUI(FakeClient(), FakeOpenList())
+        await ui.handle_cloud_links(42, "https://115.com/s/swadult1")
+        self.assertIn("库内已有", edits[-1][0])
+        tok = next(iter(ui._shares))
+        await ui.handle_action(42, 42, ["s", "sa", tok, "a"], FakeEvent())
+        _t, view_un, ans = await ui.handle_action(42, 42, ["s", "un", tok], FakeEvent())
+        self.assertTrue(ans)
+        self.assertIsNotNone(view_un)
+        # Uses server-returned landed_names directly instead of calling fs/list on passworded dir
+        self.assertIn(("remove", "/115/Yello/长视频", ["[中字] SSIS-816-C.mp4"]), calls)
+
+        h_target = "0123456789abcdef0123456789abcdef01234567"
+        await ui.handle_cloud_links(42, f"magnet:?xt=urn:btih:{h_target}&dn=SSIS-816-C")
+        mtok = next(iter(ui._magnets))
+        await ui.handle_action(42, 42, ["m", "go", mtok, "a"], FakeEvent())
+        await ui.handle_action(42, 42, ["m", "un", mtok], FakeEvent())
+        self.assertIn(("clean_offline", False, [h_target]), calls)
+
+    async def test_multi_share_batch_pagination_and_smart_text_routing(self) -> None:
+        sent: list[tuple[str, list]] = []
+
+        class FakeOpenList:
+            cinema_path = "/115/影视库"
+            adult_path = "/115/Yello/长视频"
+            shorts_path = "/115/Yello/短视频"
+
+            def path_for(self, key: str) -> str:
+                return self.adult_path if key == "adult" else self.cinema_path
+
+            def label_for(self, key: str) -> str:
+                return "🔞 Yello/长视频" if key == "adult" else "🎬 影视库"
+
+            async def check_cinema_owned(self, query: str) -> list[str]:
+                return [f"{query} (2024)"]
+
+            async def check_adult_owned(self, query: str) -> list[str]:
+                return []
+
+        class FakeSearcher:
+            async def search(self, query: str) -> AdultSearchReport:
+                mags = parse_magnets(
+                    "SSIS-816-C magnet:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa&dn=SSIS-816-C",
+                    adult_hint=True,
+                )
+                return AdultSearchReport(
+                    query=query,
+                    code="SSIS-816",
+                    items=(AdultMagnetResult(magnet=mags[0], source="Sukebei", seeders=95),),
+                    source_counts={"Sukebei": 1},
+                    errors=(),
+                )
+
+        class FakeClient:
+            async def send_message(self, chat_id, text, *, buttons=None, link_preview=False):
+                del chat_id, link_preview
+                sent.append((text, buttons or []))
+                return SimpleNamespace(id=901)
+
+            async def edit_message(self, chat_id, msg_id, text, *, buttons=None, link_preview=False):
+                del chat_id, msg_id, link_preview
+                sent.append((text, buttons or []))
+
+        class FakeEvent:
+            async def answer(self, text=""):
+                del text
+
+            async def edit(self, text, buttons=None, link_preview=False):
+                del link_preview
+                sent.append((text, buttons or []))
+
+        ui = BotOpenListUI(FakeClient(), FakeOpenList(), adult_searcher=FakeSearcher())
+        links = "\n".join(f"https://115.com/s/swbatch{i}" for i in range(1, 8))
+        await ui.handle_cloud_links(42, links)
+        self.assertIn("批量 115 分享 · 共 7 条", sent[-1][0])
+        btok = next(iter(ui._share_batches))
+        _t, page2_view, _a = await ui.handle_action(42, 42, ["sb", "p", btok, "1"], FakeEvent())
+        assert page2_view is not None
+        self.assertIn("第 2/2 页", page2_view[0])
+        for row in page2_view[1]:
+            for btn in row:
+                self.assertLessEqual(len(btn.data), 64)
+
+        # Standalone JAV code triggers FakeSearcher directly
+        handled_code = await ui.handle_smart_text(42, "SSIS-816")
+        self.assertTrue(handled_code)
+        self.assertIn("Sukebei S:95", sent[-1][0])
+
+        # Plain title triggers disambiguation intent card
+        handled_title = await ui.handle_smart_text(42, "沙丘2")
+        self.assertTrue(handled_title)
+        self.assertIn("影视库已有", sent[-1][0])
+        qtok = next(iter(ui._intents))
+        self.assertEqual(
+            [btn.data for row in sent[-1][1] for btn in row],
+            [f"ui:ol:q:m:{qtok}".encode(), f"ui:ol:q:a:{qtok}".encode(), f"ui:ol:q:x:{qtok}".encode()],
+        )
+
+    async def test_unbegun_media_offers_quick_actions_when_ui_attached(self) -> None:
+        sent_cards: list[tuple[str, list]] = []
+        scheduled: list[dict | None] = []
+        hub_chats: list[int] = []
+
+        class FakeClient:
+            async def send_message(self, chat_id, text, *, buttons=None, link_preview=False):
+                del chat_id, link_preview
+                sent_cards.append((text, buttons or []))
+                return SimpleNamespace(id=1001)
+
+            def add_event_handler(self, *args, **kwargs):
+                del args, kwargs
+
+        class FakeControl:
+            archive_enabled = True
+
+            async def status(self):
+                return {"queue_paused": False, "jobs": {}, "active_jobs": [], "archive": {}, "cache": {}}
+
+        ui = BotUIRouter(
+            FakeClient(),
+            FakeControl(),
+            allowed_users=(42,),
+            openlist=SimpleNamespace(
+                quick_status_line=lambda: None,
+                send_hub=lambda cid: _async_append(hub_chats, cid),
+                handle_smart_text=lambda cid, txt: _async_false(),
+            ),
+        )
+
+        async def _async_append(lst, val):
+            lst.append(val)
+
+        async def _async_false():
+            return False
+
+        settings = SimpleNamespace(worker_concurrency=1, allowed_users=(42,), url_enabled=False, destination="@c")
+        runtime = TelethonIntakeRuntime(FakeClient(), settings, SimpleNamespace(), SimpleNamespace())
+        runtime.attach_ui(ui)
+        runtime._from_message = lambda _msg, _chat: SimpleNamespace(  # type: ignore[method-assign]
+            kind="video", source="telegram", source_chat_id=42, source_message_id=10
+        )
+
+        async def fake_accept(chat_id, owner_id, media, *, policy_extra=None, spoiler_mode=None, status_message=None):
+            del chat_id, owner_id, spoiler_mode, status_message
+            scheduled.append(policy_extra)
+            return (len(list(media)), 0)
+
+        runtime._accept_and_schedule = fake_accept  # type: ignore[method-assign]
+
+        # ReplyKeyboard BTN_FIND routes to OpenList hub
+        kb = reply_keyboard(collecting=False)
+        self.assertEqual(kb[0][1].button.text, BTN_FIND)
+        with self.assertRaises(Exception):
+            await runtime._on_message(SimpleNamespace(sender_id=42, chat_id=42, raw_text=BTN_FIND, message=SimpleNamespace()))
+        self.assertEqual(hub_chats, [42])
+
+        # Unbegun video opens quick-media card and ui:qm:arc schedules archive_only=True
+        await runtime._on_message(
+            SimpleNamespace(sender_id=42, chat_id=42, raw_text="", message=SimpleNamespace(media=object(), entities=None, reply_markup=None))
+        )
+        self.assertTrue(sent_cards)
+        last_text, last_btns = sent_cards[-1]
+        self.assertIn("收到 **1** 个媒体文件", last_text)
+        arc_data = last_btns[0][1].data.decode()
+        self.assertTrue(arc_data.startswith("ui:qm:arc:"))
+        tok = arc_data.split(":")[-1]
+        toast, view = await runtime.handle_quick_media_action(42, 42, "arc", tok)
+        self.assertEqual(toast, "已提交任务")
+        self.assertEqual(scheduled, [{"archive_only": True}])
+        self.assertIn("仅存短视频网盘", view[0])
 
 
 if __name__ == "__main__":

@@ -451,6 +451,7 @@ async def run(*, check_only: bool = False) -> None:
                 cinema_path=settings.openlist_cinema_path,
                 adult_path=settings.openlist_adult_path,
                 shorts_path=settings.archive_remote_root or "/115/Yello/短视频",
+                webdav_url=settings.archive_url,
             )
             bot_openlist = BotOpenListUI(gateway.client, openlist_client)
         live_tracker = LiveJobTracker(gateway.client, bot_control)

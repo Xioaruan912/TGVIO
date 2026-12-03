@@ -10,7 +10,7 @@ from telethon import Button
 
 from tgvio.adapters.openlist_client import PPEEOpenListClient, Share115Peek
 from tgvio.adapters.telegram.bot_ui_pick import fmt_bytes
-from tgvio.domain.ppee_links import ParsedMagnet, Share115Link
+from tgvio.domain.ppee_links import ParsedMagnet, Share115Link, parse_adult_code
 
 PICK_PAGE_SIZE = 6
 _VIDEO_EXTS = frozenset({".mp4", ".mkv", ".avi", ".mov", ".wmv", ".flv", ".webm", ".m4v", ".ts", ".m2ts", ".rmvb", ".iso"})
@@ -45,6 +45,8 @@ class ShareUndoRecord:
     dir_id: str
     loose_video_stem: str = ""
     saved_count: int = 0
+    landed_names: tuple[str, ...] = ()
+    made_dir: bool = False
 
 
 @dataclass
@@ -58,6 +60,18 @@ class ShareSession:
     picking: bool = False
     status_note: str = ""
     last_save: ShareUndoRecord | None = None
+    owned_hints: tuple[str, ...] = ()
+    organize_note: str = ""
+    message: Any = None
+
+
+@dataclass
+class ShareBatchSession:
+    """Paginated batch chooser when >= 3 115 share links arrive together."""
+
+    shares: tuple[Share115Link, ...]
+    page: int = 0
+    status_note: str = ""
 
 
 @dataclass
@@ -71,6 +85,7 @@ class MagnetUndoRecord:
     marked_organize: bool
     urls: tuple[str, ...]
     submitted: int
+    info_hashes: tuple[str, ...] = ()
 
 
 @dataclass
@@ -81,6 +96,10 @@ class MagnetSession:
     status_note: str = ""
     retry_clean_target: str = ""  # "c" | "a" when 10008 occurred
     last_submit: MagnetUndoRecord | None = None
+    owned_hints: tuple[str, ...] = ()
+    organize_note: str = ""
+    search_meta: dict[str, tuple[str, int]] = field(default_factory=dict)
+    message: Any = None
 
 
 @dataclass
@@ -89,6 +108,15 @@ class SearchSession:
     hits: list[dict[str, Any]]
     in_library: list[dict[str, Any]]
     status_note: str = ""
+
+
+@dataclass
+class TextIntentSession:
+    """Disambiguation card when a plain text title/actor query arrives without commands."""
+
+    query: str
+    cinema_hints: tuple[str, ...] = ()
+    adult_hints: tuple[str, ...] = ()
 
 
 def render_share_card(
@@ -120,6 +148,8 @@ def render_share_card(
             f"**内容**：共 {len(peek.items)} 项{size_part}{pwd_part}",
             f"**参考分类**：{rec_hint}",
         ]
+        if session.owned_hints:
+            lines.append(f"⚠️ **库内已有**：{' / '.join(session.owned_hints[:2])}（防重复提醒）")
         preview_lines: list[str] = []
         for idx, item in enumerate(peek.items[:6], start=1):
             icon = "📁" if item.is_dir else "🎬"
@@ -132,6 +162,8 @@ def render_share_card(
                 lines.append(f"… 其余 {len(peek.items) - 6} 项可点「挑文件 / 选季」查看")
         if session.status_note:
             lines.append(f"──────────────────\n{session.status_note}")
+        if session.organize_note:
+            lines.append(session.organize_note)
 
         if session.last_save is not None:
             saved_to = session.last_save.target_key
@@ -175,6 +207,8 @@ def render_share_card(
         path_hdr + (f" · 已选 **{len(session.selected_ids)}** 项" if session.selected_ids else ""),
         "──────────────────",
     ]
+    if session.owned_hints:
+        lines.append(f"⚠️ **库内已有**：{' / '.join(session.owned_hints[:2])}（防重复提醒）")
     for offset, item in enumerate(chunk, start=1):
         mark = "✓" if item.item_id in session.selected_ids else "○"
         icon = "📁" if item.is_dir else "🎬"
@@ -224,6 +258,55 @@ def render_share_card(
     return ("\n".join(lines), buttons)
 
 
+def render_share_batch_card(token: str, session: ShareBatchSession) -> tuple[str, list[list[Any]]]:
+    """Render paginated chooser when >= 3 115 shares arrive in one message."""
+
+    page_size = 5
+    total = len(session.shares)
+    pages = max(1, (total + page_size - 1) // page_size)
+    page = max(0, min(session.page, pages - 1))
+    session.page = page
+    start = page * page_size
+    chunk = session.shares[start : start + page_size]
+
+    lines = [
+        f"**☁️ 批量 115 分享 · 共 {total} 条**（第 {page + 1}/{pages} 页）",
+        "──────────────────",
+        "点序号逐条预览挑文件，或选择单一目标库整批转存：",
+    ]
+    for offset, share in enumerate(chunk, start=1):
+        pwd = f"提取码 `{share.password}`" if share.password else "无提取码"
+        lines.append(f"`{offset}.` `{share.code}` · {pwd}")
+    if session.status_note:
+        lines.append(f"──────────────────\n{session.status_note}")
+
+    buttons: list[list[Any]] = []
+    open_row: list[Any] = []
+    for offset, share in enumerate(chunk, start=1):
+        abs_idx = start + offset - 1
+        open_row.append(Button.inline(f"#{offset} {share.code[:8]}", f"ui:ol:sb:o:{token}:{abs_idx}".encode()))
+        if len(open_row) == 3:
+            buttons.append(open_row)
+            open_row = []
+    if open_row:
+        buttons.append(open_row)
+
+    buttons.append(
+        [
+            Button.inline("🎬 本批全存影视库", f"ui:ol:sb:bc:{token}".encode()),
+            Button.inline("🔞 本批全存长视频", f"ui:ol:sb:ba:{token}".encode()),
+        ]
+    )
+    nav: list[Any] = []
+    if page > 0:
+        nav.append(Button.inline("‹ 上页", f"ui:ol:sb:p:{token}:{page - 1}".encode()))
+    if page + 1 < pages:
+        nav.append(Button.inline("下页 ›", f"ui:ol:sb:p:{token}:{page + 1}".encode()))
+    nav.append(Button.inline("✕ 关闭", f"ui:ol:cls:{token}".encode()))
+    buttons.append(nav)
+    return ("\n".join(lines), buttons)
+
+
 def render_magnet_card(
     ol: PPEEOpenListClient,
     token: str,
@@ -254,17 +337,23 @@ def render_magnet_card(
         code_str = " · ".join(f"`{c}`" for c in codes[:4]) + (" …" if len(codes) > 4 else "")
         lines.append(f"**识别番号**：{code_str}")
     lines.append(f"**参考分类**：{rec_hint}")
+    if session.owned_hints:
+        lines.append(f"⚠️ **库内已有**：{' / '.join(session.owned_hints[:2])}（防重复提醒）")
     lines.append("──────────────────")
     for idx, mag in enumerate(magnets[:6]):
         mark = "✓" if idx in session.selected else "○"
         tag_str = f" `[{'·'.join(mag.tags[:4])}]`" if mag.tags else ""
         sz_str = f" · {fmt_bytes(mag.size_bytes)}" if mag.size_bytes else ""
+        meta = session.search_meta.get(mag.info_hash)
+        meta_str = f" · {meta[0]} S:{meta[1]}" if meta and meta[1] > 0 else (f" · {meta[0]}" if meta and meta[0] else "")
         prefix = f"`{idx + 1}.` {mark} " if len(magnets) > 1 else "• "
-        lines.append(f"{prefix}{short_text(mag.title, 38)}{sz_str}{tag_str}")
+        lines.append(f"{prefix}{short_text(mag.title, 38)}{sz_str}{meta_str}{tag_str}")
     if len(magnets) > 6:
         lines.append(f"… 共解析 {len(magnets)} 条（已选 {len(session.selected)} 条）")
     if session.status_note:
         lines.append(f"──────────────────\n{session.status_note}")
+    if session.organize_note:
+        lines.append(session.organize_note)
 
     if session.last_submit is not None:
         sub_to = session.last_submit.target_key
@@ -357,4 +446,27 @@ def render_search_card(token: str, session: SearchSession) -> tuple[str, list[li
             Button.inline("‹ 115 助手", b"ui:ol:home"),
         ]
     )
+    return ("\n".join(lines), buttons)
+
+
+def render_text_intent_card(token: str, session: TextIntentSession) -> tuple[str, list[list[Any]]]:
+    """Render zero-command intent prompt when a plain title/actor name arrives."""
+
+    code, _tags = parse_adult_code(session.query)
+    lines = [
+        f"**🔍 识别关键词**：`{short_text(session.query, 34)}`",
+        "──────────────────",
+        "你想用 PPEEopenlist 执行哪类搜索？（搜到后再自选入库）",
+    ]
+    if code:
+        lines[0] = f"**🔞 识别番号**：`{code}`"
+    if session.cinema_hints:
+        lines.append(f"⚠️ **影视库已有**：{' / '.join(session.cinema_hints[:2])}")
+    if session.adult_hints:
+        lines.append(f"⚠️ **长视频已有**：{' / '.join(session.adult_hints[:2])}")
+    buttons = [
+        [Button.inline("🎬 搜影视资源 (115+BT)", f"ui:ol:q:m:{token}".encode())],
+        [Button.inline("🔞 搜私密磁力 (番号/演员)", f"ui:ol:q:a:{token}".encode())],
+        [Button.inline("✕ 取消", f"ui:ol:q:x:{token}".encode())],
+    ]
     return ("\n".join(lines), buttons)

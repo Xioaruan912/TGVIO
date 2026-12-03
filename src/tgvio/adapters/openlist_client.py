@@ -13,8 +13,10 @@ import hashlib
 import json
 import logging
 import re
+import time
 from typing import Any
-from urllib.parse import quote
+from urllib.parse import quote, unquote, urlsplit
+import xml.etree.ElementTree as ET
 
 import aiohttp
 
@@ -196,6 +198,7 @@ class PPEEOpenListClient:
         cinema_path: str = "/115/影视库",
         adult_path: str = "/115/Yello/长视频",
         shorts_path: str = "/115/Yello/短视频",
+        webdav_url: str = "",
         timeout_seconds: float = 25.0,
     ) -> None:
         self._base_url = base_url.strip().rstrip("/")
@@ -204,10 +207,28 @@ class PPEEOpenListClient:
         self._cinema_path = "/" + cinema_path.strip("/")
         self._adult_path = "/" + adult_path.strip("/")
         self._shorts_path = "/" + shorts_path.strip("/")
+        self._webdav_url = self._resolve_webdav_root(webdav_url)
         self._timeout = max(5.0, float(timeout_seconds))
         self._token: str = ""
         self._login_lock = asyncio.Lock()
+        self._adult_names_cache: tuple[float, list[str]] | None = None
         self._log = logging.getLogger("tgvio.openlist")
+
+    def _resolve_webdav_root(self, raw_webdav: str) -> str:
+        raw = (raw_webdav or "").strip().rstrip("/")
+        if raw:
+            parsed = urlsplit(raw)
+            if parsed.scheme in {"http", "https"} and parsed.netloc:
+                path = (parsed.path or "").rstrip("/")
+                idx = path.lower().find("/dav")
+                if idx >= 0:
+                    path = path[: idx + 4]
+                elif not path:
+                    path = "/dav"
+                return f"{parsed.scheme}://{parsed.netloc}{path}".rstrip("/")
+        if self._base_url:
+            return f"{self._base_url}/dav"
+        return ""
 
     @property
     def base_url(self) -> str:
@@ -375,14 +396,14 @@ class PPEEOpenListClient:
             items=items,
         )
 
-    async def save_115_share(
+    async def save_115_share_with_names(
         self,
         link: str,
         *,
         path: str,
         ids: list[str],
         dir_id: str = "",
-    ) -> int:
+    ) -> tuple[int, list[str], bool]:
         if not ids:
             raise OpenListApiError("请至少选择 1 个文件或文件夹", code=400)
         data = await self._request(
@@ -396,7 +417,24 @@ class PPEEOpenListClient:
             },
             timeout_seconds=45.0,
         )
-        return int((data or {}).get("saved") or len(ids))
+        payload = data if isinstance(data, dict) else {}
+        names = [str(name).strip() for name in (payload.get("names") or []) if str(name).strip()]
+        made = bool(payload.get("made"))
+        saved = int(payload.get("saved") or len(names) or len(ids))
+        return (saved, names, made)
+
+    async def save_115_share(
+        self,
+        link: str,
+        *,
+        path: str,
+        ids: list[str],
+        dir_id: str = "",
+    ) -> int:
+        saved, _names, _made = await self.save_115_share_with_names(
+            link, path=path, ids=ids, dir_id=dir_id
+        )
+        return saved
 
     # ------------------------------------------------------- offline download
     async def offline_tools(self, path: str) -> list[str]:
@@ -517,14 +555,135 @@ class PPEEOpenListClient:
         )
 
     # --------------------------------------------- PPEEopenlist companion ops
-    async def clean_115_offline(self, *, all_tasks: bool = False) -> dict[str, Any]:
+    async def clean_115_offline(
+        self,
+        *,
+        all_tasks: bool = False,
+        hashes: list[str] | tuple[str, ...] = (),
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {"all": bool(all_tasks)}
+        clean_hashes = [str(h).strip().lower() for h in hashes if str(h).strip()]
+        if clean_hashes:
+            body["hashes"] = clean_hashes
         data = await self._request(
             "POST",
             "/admin/tgvio/offline/clean",
-            json_body={"all": bool(all_tasks)},
+            json_body=body,
             timeout_seconds=45.0,
         )
         return dict(data or {})
+
+    async def check_cinema_owned(self, query: str) -> list[str]:
+        """Check local PPEEopenlist cinema index for existing copies (0 115 API calls)."""
+
+        clean = (query or "").strip()
+        if len(clean) < 2:
+            return []
+        try:
+            data = await self.site_search(clean, limit=6)
+        except Exception:  # noqa: BLE001 - duplicate hint is best-effort
+            return []
+        raw_items = data.get("items") or data.get("content") or []
+        if not isinstance(raw_items, list):
+            return []
+        matches: list[str] = []
+        cinema_prefix = self._cinema_path.rstrip("/")
+        for entry in raw_items:
+            if not isinstance(entry, dict):
+                continue
+            parent = str(entry.get("parent") or entry.get("path") or "").strip()
+            name = str(entry.get("name") or entry.get("title") or "").strip()
+            if not name:
+                continue
+            if parent and not (parent == cinema_prefix or parent.startswith(f"{cinema_prefix}/")):
+                continue
+            label = name if len(name) <= 44 else f"{name[:41]}..."
+            if label not in matches:
+                matches.append(label)
+            if len(matches) >= 3:
+                break
+        return matches
+
+    async def list_adult_names(self, *, max_age_seconds: float = 60.0) -> list[str]:
+        """Read top-level names in adult directory via WebDAV PROPFIND (60s TTL cache)."""
+
+        now = time.monotonic()
+        cached = self._adult_names_cache
+        if cached is not None and (now - cached[0]) < max(0.0, float(max_age_seconds)):
+            return list(cached[1])
+        if not self._webdav_url or not self._username or not self._password:
+            return []
+        target_url = f"{self._webdav_url}{quote(self._adult_path, safe='/')}/"
+        timeout = aiohttp.ClientTimeout(total=10.0)
+        auth = aiohttp.BasicAuth(self._username, self._password)
+        headers = {"Depth": "1", "Content-Type": "application/xml"}
+        try:
+            async with aiohttp.ClientSession(timeout=timeout, auth=auth) as session:
+                async with session.request("PROPFIND", target_url, headers=headers) as resp:
+                    if resp.status not in (200, 207):
+                        return []
+                    xml_bytes = await resp.content.read(2 << 20)
+        except Exception:  # noqa: BLE001 - best-effort duplicate check
+            return []
+
+        names = self._parse_propfind_names(xml_bytes, base_path=self._adult_path)
+        self._adult_names_cache = (now, names)
+        return list(names)
+
+    def invalidate_adult_cache(self) -> None:
+        self._adult_names_cache = None
+
+    def _parse_propfind_names(self, xml_bytes: bytes, *, base_path: str) -> list[str]:
+        if not xml_bytes or b"<!DOCTYPE" in xml_bytes.upper() or b"<!ENTITY" in xml_bytes.upper():
+            return []
+        try:
+            root = ET.fromstring(xml_bytes)
+        except ET.ParseError:
+            return []
+        base_norm = "/" + base_path.strip("/")
+        names: list[str] = []
+        seen: set[str] = set()
+        for resp_el in root.iter():
+            if resp_el.tag.rsplit("}", 1)[-1].lower() != "response":
+                continue
+            href_text = ""
+            for child in resp_el:
+                if child.tag.rsplit("}", 1)[-1].lower() == "href":
+                    href_text = (child.text or "").strip()
+                    break
+            if not href_text:
+                continue
+            href_path = "/" + unquote(urlsplit(href_text).path).strip("/")
+            # Strip /dav prefix if present before comparing with base_norm
+            if href_path.lower().startswith("/dav/"):
+                href_path = href_path[4:]
+            if href_path.rstrip("/") == base_norm.rstrip("/"):
+                continue
+            leaf = href_path.rstrip("/").rsplit("/", 1)[-1].strip()
+            if not leaf or leaf.startswith(".") or leaf in seen:
+                continue
+            seen.add(leaf)
+            names.append(leaf)
+        return names
+
+    async def check_adult_owned(self, query: str) -> list[str]:
+        """Match code or keyword against top-level entries in Yello/长视频."""
+
+        clean = (query or "").strip().lower()
+        if len(clean) < 2:
+            return []
+        compact_query = clean.replace("-", "").replace("_", "").replace(" ", "")
+        names = await self.list_adult_names()
+        matches: list[str] = []
+        for name in names:
+            low = name.lower()
+            compact_name = low.replace("-", "").replace("_", "").replace(" ", "")
+            if clean in low or (len(compact_query) >= 4 and compact_query in compact_name):
+                label = name if len(name) <= 44 else f"{name[:41]}..."
+                matches.append(label)
+                if len(matches) >= 3:
+                    break
+        return matches
 
     async def stats(self) -> dict[str, Any]:
         data = await self._request("GET", "/tgvio/stats", timeout_seconds=12.0)

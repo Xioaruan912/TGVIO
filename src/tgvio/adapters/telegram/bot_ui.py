@@ -39,6 +39,7 @@ _SPOILER_LABELS = {
 
 BTN_BEGIN = "📥 开始收集"
 BTN_END = "✅ 结束收集"
+BTN_FIND = "🔍 搜片 / 115"
 BTN_PICK = "🔒 禁转挑选"
 BTN_JOBS = "📋 任务进度"
 BTN_HOME = "⚙️ 控制台"
@@ -49,8 +50,8 @@ def reply_keyboard(*, collecting: bool = False) -> list[list[Any]]:
 
     first = Button.text(BTN_END if collecting else BTN_BEGIN, resize=True)
     return [
-        [first, Button.text(BTN_PICK, resize=True)],
-        [Button.text(BTN_JOBS, resize=True), Button.text(BTN_HOME, resize=True)],
+        [first, Button.text(BTN_FIND, resize=True)],
+        [Button.text(BTN_PICK, resize=True), Button.text(BTN_HOME, resize=True)],
     ]
 
 
@@ -94,8 +95,15 @@ class BotUIRouter:
         self._live_tracker = live_tracker
         self._draft_summary = draft_summary
         self._on_collection_action = on_collection_action
+        self._quick_media_handler: Callable[[int, int, str, str], Awaitable[tuple[str, tuple[str, list[list[Any]]] | None]]] | None = None
         self._pick = BotPickUI(source, archive_enabled=control.archive_enabled)
         self._log = logging.getLogger("tgvio.telegram.ui")
+
+    def bind_quick_media_handler(
+        self,
+        handler: Callable[[int, int, str, str], Awaitable[tuple[str, tuple[str, list[list[Any]]] | None]]],
+    ) -> None:
+        self._quick_media_handler = handler
 
     @property
     def douyin(self) -> BotDouyinUI | None:
@@ -134,6 +142,36 @@ class BotUIRouter:
             await self._client.send_message(chat_id, "PPEEopenlist 站内找资源未启用。", link_preview=False)
             return
         await self._openlist.search_and_reply(chat_id, query)
+
+    async def search_adult_openlist(self, chat_id: int, query: str) -> None:
+        if self._openlist is None:
+            await self._client.send_message(chat_id, "PPEEopenlist 私密磁力检索未启用。", link_preview=False)
+            return
+        await self._openlist.search_adult_and_reply(chat_id, query)
+
+    async def handle_smart_text(self, chat_id: int, text: str) -> bool:
+        if self._openlist is None:
+            return False
+        return await self._openlist.handle_smart_text(chat_id, text)
+
+    async def offer_quick_media(self, chat_id: int, token: str, count: int) -> None:
+        label = f"收到 **{count}** 个媒体文件" if count > 1 else "收到 **1** 个媒体文件"
+        text = (
+            f"**📥 {label}**\n"
+            "──────────────────\n"
+            "无需先输入 `/begin`，直接选择本次处理方式："
+        )
+        buttons = [
+            [
+                Button.inline("📤 发频道+存短视频", f"ui:qm:pub:{token}".encode()),
+                Button.inline("☁️ 仅存短视频", f"ui:qm:arc:{token}".encode()),
+            ],
+            [
+                Button.inline("📥 转入 /begin 收集", f"ui:qm:col:{token}".encode()),
+                Button.inline("✕ 忽略", f"ui:qm:ign:{token}".encode()),
+            ],
+        ]
+        await self._client.send_message(chat_id, text, buttons=buttons, link_preview=False)
 
     async def send_douyin_guide(self, chat_id: int) -> None:
         if self._douyin is None:
@@ -607,6 +645,10 @@ class BotUIRouter:
             elif section == "col" and len(parts) > 2 and self._on_collection_action is not None:
                 toast = await self._on_collection_action(chat_id, sender_id, parts[2])
                 view = await self.render_home(chat_id, sender_id)
+            elif section == "qm" and len(parts) >= 4 and self._quick_media_handler is not None:
+                await event.answer("⏳ 正在处理媒体…")
+                already_answered = True
+                toast, view = await self._quick_media_handler(chat_id, sender_id, parts[2], parts[3])
         except BotControlError as exc:
             if not already_answered:
                 await event.answer(str(exc), alert=True)
