@@ -170,23 +170,65 @@ class BotUIRouter:
             return False
         return await self._openlist.handle_smart_text(chat_id, text)
 
-    async def offer_quick_media(self, chat_id: int, token: str, count: int) -> None:
-        label = f"收到 **{count}** 个媒体文件" if count > 1 else "收到 **1** 个媒体文件"
-        text = (
-            f"**📥 {label}**\n"
-            "──────────────────\n"
-            "无需先输入 `/begin`，直接选择本次处理方式："
-        )
-        buttons = [
-            [
-                Button.inline("📤 发频道+存短视频", f"ui:qm:pub:{token}".encode()),
-                Button.inline("☁️ 仅存短视频", f"ui:qm:arc:{token}".encode()),
-            ],
-            [
-                Button.inline("📥 转入 /begin 收集", f"ui:qm:col:{token}".encode()),
-                Button.inline("✕ 忽略", f"ui:qm:ign:{token}".encode()),
-            ],
-        ]
+    async def offer_quick_media(
+        self,
+        chat_id: int,
+        token: str,
+        count: int,
+        *,
+        thread_count: int = 0,
+        existing_message=None,
+    ) -> None:
+        if thread_count > 0:
+            text = (
+                "**💬 识别到评论区多视频合集**\n"
+                "──────────────────\n"
+                f"当前链接含 **{count}** 个媒体，同帖评论区共有 **{thread_count}** 个同源媒体。\n"
+                "无需先输入 `/begin`，直接选择抓取范围："
+            )
+            buttons = [
+                [
+                    Button.inline(f"📤 整楼 ({thread_count}) · 发频道+存盘", f"ui:qm:tpub:{token}".encode()),
+                    Button.inline(f"☁️ 整楼 ({thread_count}) · 仅存网盘", f"ui:qm:tarc:{token}".encode()),
+                ],
+                [
+                    Button.inline(f"🎯 仅本条 ({count}) · 发频道+存盘", f"ui:qm:pub:{token}".encode()),
+                    Button.inline(f"☁️ 仅本条 ({count}) · 仅存网盘", f"ui:qm:arc:{token}".encode()),
+                ],
+                [
+                    Button.inline("📥 整楼转入 /begin", f"ui:qm:tcol:{token}".encode()),
+                    Button.inline("✕ 忽略", f"ui:qm:ign:{token}".encode()),
+                ],
+            ]
+        else:
+            label = f"收到 **{count}** 个媒体文件" if count > 1 else "收到 **1** 个媒体文件"
+            text = (
+                f"**📥 {label}**\n"
+                "──────────────────\n"
+                "无需先输入 `/begin`，直接选择本次处理方式："
+            )
+            buttons = [
+                [
+                    Button.inline("📤 发频道+存短视频", f"ui:qm:pub:{token}".encode()),
+                    Button.inline("☁️ 仅存短视频", f"ui:qm:arc:{token}".encode()),
+                ],
+                [
+                    Button.inline("📥 转入 /begin 收集", f"ui:qm:col:{token}".encode()),
+                    Button.inline("✕ 忽略", f"ui:qm:ign:{token}".encode()),
+                ],
+            ]
+        if existing_message is not None and hasattr(self._client, "edit_message"):
+            try:
+                await self._client.edit_message(
+                    chat_id,
+                    getattr(existing_message, "id", existing_message),
+                    text,
+                    buttons=buttons,
+                    link_preview=False,
+                )
+                return
+            except Exception:  # noqa: BLE001 - fall back to sending a fresh card
+                pass
         await self._client.send_message(chat_id, text, buttons=buttons, link_preview=False)
 
     async def send_douyin_guide(self, chat_id: int) -> None:

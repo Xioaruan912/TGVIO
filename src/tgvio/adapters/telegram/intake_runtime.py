@@ -79,6 +79,7 @@ class TelethonIntakeRuntime(IntakeMediaMixin, IntakeManualMixin):
         self._manual_ack_tasks: set[asyncio.Task] = set()
         self._unbegun_notice_at: dict[tuple[int, int], float] = {}
         self._quick_media_batches: dict[str, tuple[float, int, int, list[IncomingMedia]]] = {}
+        self._quick_thread_batches: dict[str, list[IncomingMedia]] = {}
         self._semaphore = asyncio.Semaphore(settings.worker_concurrency)
         self._repository = getattr(processor, "repository", None)
         self._dispatcher = (
@@ -302,31 +303,7 @@ class TelethonIntakeRuntime(IntakeMediaMixin, IntakeManualMixin):
             await self._collect_manual(collection, [incoming])
             return
         if self._source_reader is not None and raw_text and is_telegram_link(raw_text):
-            probing_msg = (
-                await self._safe_send(chat_id, "🔍 正在读取频道链接中的媒体信息…")
-                if self._live_tracker is not None and collection is None
-                else None
-            )
-            media = await self._source_reader.resolve_link(raw_text)
-            if not media:
-                err_text = "⚠️ 读不到这个 Telegram 链接：请确认个人号已加入该频道、链接指向媒体消息，或先点「🔒 禁转挑选」浏览。"
-                if probing_msg is not None and hasattr(self._client, "edit_message"):
-                    try:
-                        await self._client.edit_message(
-                            chat_id,
-                            getattr(probing_msg, "id", probing_msg),
-                            err_text,
-                            link_preview=False,
-                        )
-                        return
-                    except Exception:  # noqa: BLE001
-                        pass
-                await self._safe_send(chat_id, err_text)
-                return
-            if collection is not None:
-                await self._collect_manual(collection, media)
-            else:
-                await self._accept_and_schedule(chat_id, sender_id, media, status_message=probing_msg)
+            await self._handle_telegram_link_input(chat_id, sender_id, raw_text, collection)
             return
         if self._ui is not None and cloud_text and has_ppee_cloud_links(cloud_text):
             if await self._ui.handle_cloud_links(chat_id, cloud_text):
@@ -361,6 +338,53 @@ class TelethonIntakeRuntime(IntakeMediaMixin, IntakeManualMixin):
                 chat_id,
                 self._console_text("请先发送 /begin 开始手动收集，再转发视频、图片或链接，完成后发送 /end 提交。"),
             )
+
+    async def _handle_telegram_link_input(self, chat_id: int, sender_id: int, raw_text: str, collection) -> None:
+        probing_msg = await self._safe_send(chat_id, "🔍 正在读取频道与评论区媒体…") if collection is None else None
+        reader = self._source_reader
+        if hasattr(reader, "resolve_link_bundle"):
+            bundle = await reader.resolve_link_bundle(raw_text)
+            media = list(getattr(bundle, "media", ()) or ())
+            thread_media = list(getattr(bundle, "thread_media", ()) or ())
+        else:
+            media = list(await reader.resolve_link(raw_text))
+            thread_media = []
+        if not media:
+            err_text = "⚠️ 读不到这个 Telegram 链接：请确认个人号可访问该频道、链接指向含媒体的帖子或评论区，或使用「🔒 禁转挑选」。"
+            if probing_msg is not None and hasattr(self._client, "edit_message"):
+                try:
+                    await self._client.edit_message(chat_id, getattr(probing_msg, "id", probing_msg), err_text, link_preview=False)
+                    return
+                except Exception:  # noqa: BLE001
+                    pass
+            await self._safe_send(chat_id, err_text)
+            return
+        if collection is not None:
+            await self._collect_manual(collection, media)
+            extra = [
+                i for i in thread_media
+                if (i.source_chat_id, i.source_message_id, i.source) not in collection.seen_keys
+            ] if (thread_media and self._ui is not None) else []
+            if extra:
+                from telethon import Button
+                import secrets
+                import time
+                token = secrets.token_hex(4)
+                self._quick_media_batches[token] = (time.monotonic(), int(chat_id), int(sender_id), list(extra))
+                self._quick_thread_batches[token] = list(extra)
+                await self._safe_send(
+                    chat_id,
+                    f"💬 同帖评论区还有 **{len(extra)}** 个同源媒体，是否一并加入 `/begin` 草稿？",
+                    buttons=[[
+                        Button.inline(f"📦 一并加入 ({len(extra)})", f"ui:qm:tcol:{token}".encode()),
+                        Button.inline("✕ 不用", f"ui:qm:ign:{token}".encode()),
+                    ]],
+                )
+            return
+        if self._ui is not None and hasattr(self._ui, "offer_quick_media"):
+            await self._offer_unbegun_media(chat_id, sender_id, media, thread_media=thread_media or None, existing_message=probing_msg)
+            return
+        await self._accept_and_schedule(chat_id, sender_id, thread_media or media, status_message=probing_msg)
 
     async def _on_album(self, event) -> None:
         if not event.messages or not self._authorized(event.messages[0].sender_id):

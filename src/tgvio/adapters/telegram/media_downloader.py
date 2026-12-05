@@ -17,11 +17,49 @@ from tgvio.observability import log_event
 
 
 class TelethonMediaDownloader:
+    async def _fetch_source_message(self, item: MediaItem):
+        message = None
+        try:
+            message = await self._client.get_messages(item.source_chat_id, ids=item.source_message_id)
+        except Exception:  # noqa: BLE001 - fall back to discussion thread lookup
+            message = None
+        if message is not None and getattr(message, "media", None) is not None:
+            return message
+
+        meta = item.metadata or {}
+        origin_raw = meta.get("discussion_origin_chat")
+        origin_post = meta.get("discussion_origin_post")
+        if (
+            origin_raw
+            and origin_post is not None
+            and item.source_message_id is not None
+            and callable(getattr(self._client, "iter_messages", None))
+        ):
+            origin_chat: str | int = (
+                int(str(origin_raw))
+                if str(origin_raw).lstrip("-").isdigit()
+                else str(origin_raw)
+            )
+            target_id = int(item.source_message_id)
+            try:
+                async for reply in self._client.iter_messages(
+                    origin_chat,
+                    reply_to=int(origin_post),
+                    min_id=max(0, target_id - 1),
+                    max_id=target_id + 1,
+                    limit=5,
+                ):
+                    if int(getattr(reply, "id", 0) or 0) == target_id and getattr(reply, "media", None) is not None:
+                        return reply
+            except Exception:  # noqa: BLE001 - fallback exhausted
+                pass
+        return message
+
     async def download_bounded(self, item: MediaItem, target_dir: Path, *, max_bytes: int) -> MediaItem:
         """Preview-only stream: enforce actual bytes before writing; no fallback."""
         if item.source_chat_id is None or item.source_message_id is None:
             raise ValueError("preview source unavailable")
-        message = await self._client.get_messages(item.source_chat_id, ids=item.source_message_id)
+        message = await self._fetch_source_message(item)
         if message is None or message.media is None:
             raise ValueError("preview source unavailable")
         limit = max(1, int(max_bytes))
@@ -72,10 +110,7 @@ class TelethonMediaDownloader:
     ) -> MediaItem:
         if item.source_chat_id is None or item.source_message_id is None:
             raise ValueError(f"media item {item.index} has no Telegram source ids")
-        message = await self._client.get_messages(
-            item.source_chat_id,
-            ids=item.source_message_id,
-        )
+        message = await self._fetch_source_message(item)
         if message is None or message.media is None:
             raise RuntimeError(f"Telegram source message missing for item {item.index}")
 

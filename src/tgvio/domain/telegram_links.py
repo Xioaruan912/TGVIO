@@ -34,6 +34,7 @@ class TelegramLink:
 
     chat: str | int
     message_id: int
+    comment_id: int | None = None
 
 
 def _chat_ref(value: str) -> str | int:
@@ -92,8 +93,19 @@ def _parse_single_or_range(value: str, *, max_range: int = _MAX_RANGE_SPAN) -> l
         if len(segments) >= 3 and not segments[1].isdigit():
             return []
 
-    if comment_raw.isdigit() and msg_token.isdigit():
-        return [TelegramLink(chat=chat, message_id=int(comment_raw))]
+    if comment_raw and msg_token.isdigit():
+        post_id = int(msg_token)
+        if comment_raw.isdigit():
+            return [TelegramLink(chat=chat, message_id=post_id, comment_id=int(comment_raw))]
+        comment_range = _RANGE_RE.match(comment_raw)
+        if comment_range:
+            start = int(comment_range.group(1))
+            end = int(comment_range.group(2))
+            if start > end:
+                start, end = end, start
+            if end - start + 1 > max(1, int(max_range)):
+                end = start + max(1, int(max_range)) - 1
+            return [TelegramLink(chat=chat, message_id=post_id, comment_id=cid) for cid in range(start, end + 1)]
 
     if msg_token.isdigit():
         return [TelegramLink(chat=chat, message_id=int(msg_token))]
@@ -122,14 +134,15 @@ def extract_telegram_links(value: str | None, *, max_links: int = _MAX_RANGE_SPA
     text = (value or "").strip()
     if not text:
         return []
-    direct = _parse_single_or_range(text, max_range=max_links)
-    if direct:
-        return direct[:max_links]
+    if not any(ch.isspace() for ch in text):
+        direct = _parse_single_or_range(text, max_range=max_links)
+        if direct:
+            return direct[:max_links]
     found: list[TelegramLink] = []
     seen: set[tuple[str | int, int]] = set()
     for match in _TOKEN_RE.finditer(text):
         for link in _parse_single_or_range(match.group(0), max_range=max_links):
-            key = (link.chat, link.message_id)
+            key = (link.chat, link.message_id, link.comment_id)
             if key in seen:
                 continue
             seen.add(key)

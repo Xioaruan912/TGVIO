@@ -396,18 +396,39 @@ class IntakeManualMixin:
         chat_id: int,
         sender_id: int,
         media: list[IncomingMedia],
+        *,
+        thread_media: list[IncomingMedia] | None = None,
+        existing_message=None,
     ) -> None:
         if self._ui is not None and hasattr(self._ui, "offer_quick_media") and media:
             now = time.monotonic()
+            thread_batches = getattr(self, "_quick_thread_batches", None)
+            if thread_batches is None:
+                thread_batches = {}
+                self._quick_thread_batches = thread_batches
             expired = [k for k, (ts, _, _, _) in self._quick_media_batches.items() if now - ts > 3600.0]
             for k in expired:
                 self._quick_media_batches.pop(k, None)
+                thread_batches.pop(k, None)
             while len(self._quick_media_batches) >= 50:
                 oldest = min(self._quick_media_batches, key=lambda k: self._quick_media_batches[k][0])
                 self._quick_media_batches.pop(oldest, None)
+                thread_batches.pop(oldest, None)
             token = secrets.token_hex(4)
             self._quick_media_batches[token] = (now, int(chat_id), int(sender_id), list(media))
-            await self._ui.offer_quick_media(int(chat_id), token, len(media))
+            thread_count = len(thread_media) if thread_media else 0
+            if thread_media:
+                thread_batches[token] = list(thread_media)
+            try:
+                await self._ui.offer_quick_media(
+                    int(chat_id),
+                    token,
+                    len(media),
+                    thread_count=thread_count,
+                    existing_message=existing_message,
+                )
+            except TypeError:
+                await self._ui.offer_quick_media(int(chat_id), token, len(media))
             return
         await self._notify_unbegun(chat_id, sender_id)
 
@@ -419,12 +440,14 @@ class IntakeManualMixin:
         token: str,
     ) -> tuple[str, tuple[str, list[list[Any]]] | None]:
         entry = self._quick_media_batches.pop(token, None)
+        thread_batch = getattr(self, "_quick_thread_batches", {}).pop(token, None)
         if entry is None or (time.monotonic() - entry[0] > 3600.0):
             return ("快捷卡片已过期，请重发媒体", ("⚠️ 该快捷操作卡片已过期，请重新转发媒体。", []))
         _ts, stored_chat, stored_sender, batch = entry
         if act == "ign":
-            return ("已忽略", ("已忽略本次转发的媒体。", []))
-        if act == "col":
+            return ("已忽略", ("已忽略本次内容。", []))
+        if act in {"col", "tcol"}:
+            chosen = (thread_batch or batch) if act == "tcol" else batch
             key = (stored_chat or int(chat_id), stored_sender or int(sender_id))
             collection = self._manual_collections.get(key)
             if collection is None:
@@ -432,17 +455,22 @@ class IntakeManualMixin:
                 collection = self._manual_collections.get(key)
             if collection is None:
                 return ("无法进入收集模式", ("⚠️ 启动 `/begin` 收集失败，请手动输入 `/begin`。", []))
-            await self._collect_manual(collection, batch)
-            return ("已加入收集草稿", (f"📥 已将 {len(batch)} 个媒体转入 `/begin` 草稿，可继续转发或点结束。", []))
-        if act in {"pub", "arc"}:
-            archive_only = act == "arc"
+            await self._collect_manual(collection, chosen)
+            return ("已加入收集草稿", (f"📥 已将 {len(chosen)} 个媒体转入 `/begin` 草稿，可继续转发或点结束。", []))
+        if act in {"pub", "arc", "tpub", "tarc"}:
+            chosen = (thread_batch or batch) if act in {"tpub", "tarc"} else batch
+            archive_only = act in {"arc", "tarc"}
             policy_extra = {"archive_only": True} if archive_only else None
-            await self._accept_and_schedule(
-                stored_chat or int(chat_id),
-                stored_sender or int(sender_id),
-                batch,
-                policy_extra=policy_extra,
-            )
+            max_items = max(1, int(getattr(self._settings, "batch_max_items", 100)))
+            target_chat = stored_chat or int(chat_id)
+            target_sender = stored_sender or int(sender_id)
+            for start in range(0, len(chosen), max_items):
+                await self._accept_and_schedule(
+                    target_chat,
+                    target_sender,
+                    chosen[start : start + max_items],
+                    policy_extra=policy_extra,
+                )
             label = "☁️ 仅存短视频网盘" if archive_only else "📤 发频道 + 存短视频网盘"
-            return ("已提交任务", (f"✅ 已提交 {len(batch)} 个媒体（{label}）。", []))
+            return ("已提交任务", (f"✅ 已提交 {len(chosen)} 个媒体（{label}）。", []))
         return ("未识别的操作", None)

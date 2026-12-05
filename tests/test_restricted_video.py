@@ -99,7 +99,21 @@ class RestrictedVideoRecognitionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((pub_topic.chat, pub_topic.message_id), ("@my_channel", 456))
 
         comment = parse_telegram_link("https://t.me/c/1234567890/100?comment=222")
-        self.assertEqual((comment.chat, comment.message_id), (-1001234567890, 222))
+        self.assertEqual((comment.chat, comment.message_id, comment.comment_id), (-1001234567890, 100, 222))
+
+        comment_range = extract_telegram_links("https://t.me/zhyseseb/921?comment=195-199")
+        self.assertEqual(
+            [(l.chat, l.message_id, l.comment_id) for l in comment_range],
+            [("@zhyseseb", 921, cid) for cid in range(195, 200)],
+        )
+
+        multi_comments = extract_telegram_links(
+            "https://t.me/zhyseseb/921?comment=197\nhttps://t.me/zhyseseb/921?comment=199"
+        )
+        self.assertEqual(
+            [(l.chat, l.message_id, l.comment_id) for l in multi_comments],
+            [("@zhyseseb", 921, 197), ("@zhyseseb", 921, 199)],
+        )
 
         deep = parse_telegram_link("tg://privatepost?channel=1234567890&post=77")
         self.assertEqual((deep.chat, deep.message_id), (-1001234567890, 77))

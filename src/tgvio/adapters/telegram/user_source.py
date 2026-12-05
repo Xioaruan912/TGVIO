@@ -11,7 +11,7 @@ from __future__ import annotations
 import asyncio
 from contextlib import suppress
 from collections import Counter
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 import logging
 from pathlib import Path
@@ -55,6 +55,14 @@ class ThumbnailCandidate:
 
     path: Path
     needs_frame: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class ResolvedLinkResult:
+    """Resolved media from a Telegram link plus optional full comment-thread media."""
+
+    media: list[IncomingMedia]
+    thread_media: list[IncomingMedia] = field(default_factory=list)
 
 
 @dataclass(frozen=True, slots=True)
@@ -597,35 +605,210 @@ class UserSourceReader:
             return bool(getattr(document, "thumbs", None))
         return False
 
-    async def resolve_link(self, url: str) -> list[IncomingMedia]:
+    @staticmethod
+    def _attach_discussion_context(
+        items: list[IncomingMedia],
+        origin_chat: str | int,
+        origin_post: int,
+        post_caption: str = "",
+    ) -> list[IncomingMedia]:
+        if not items:
+            return []
+        updated: list[IncomingMedia] = []
+        for item in items:
+            meta = dict(item.metadata)
+            meta["discussion_origin_chat"] = str(origin_chat)
+            meta["discussion_origin_post"] = int(origin_post)
+            updated.append(replace(item, metadata=meta))
+        clean_caption = (post_caption or "").strip()
+        if clean_caption and not any(i.caption.strip() for i in updated):
+            updated[0] = replace(updated[0], caption=clean_caption)
+        return updated
+
+    async def _fetch_comment_thread(self, entity, post_id: int) -> tuple[list, str]:
+        post_caption = ""
+        with suppress(Exception):
+            post_msg = await self._client.get_messages(entity, ids=int(post_id))
+            if post_msg is not None:
+                post_caption = str(getattr(post_msg, "message", "") or "").strip()
+        replies: list = []
+        try:
+            async for msg in self._client.iter_messages(
+                entity,
+                reply_to=int(post_id),
+                reverse=True,
+                limit=250,
+            ):
+                replies.append(msg)
+        except Exception:  # noqa: BLE001 - mock clients or disabled threads degrade gracefully
+            replies = []
+        return (replies, post_caption)
+
+    async def _fallback_single_comment(self, entity, post_id: int, comment_id: int):
+        if callable(self._client):
+            with suppress(Exception):
+                from telethon.tl.functions.messages import GetDiscussionMessageRequest
+
+                disc = await self._client(GetDiscussionMessageRequest(peer=entity, msg_id=int(post_id)))
+                msgs = getattr(disc, "messages", None)
+                if msgs:
+                    disc_peer = getattr(msgs[0], "peer_id", None)
+                    if disc_peer is not None:
+                        target = await self._client.get_messages(disc_peer, ids=int(comment_id))
+                        if target is not None:
+                            return target
+        with suppress(Exception):
+            return await self._client.get_messages(entity, ids=int(comment_id))
+        return None
+
+    def _filter_thread_author_media(
+        self,
+        replies: list,
+        *,
+        author_id: int | None = None,
+    ) -> list[IncomingMedia]:
+        if author_id is not None:
+            if int(author_id) < 0:
+                kept = [
+                    m
+                    for m in replies
+                    if (getattr(m, "sender_id", None) is not None and int(m.sender_id) < 0)
+                    or bool(getattr(m, "post", False))
+                ]
+            else:
+                kept = [m for m in replies if getattr(m, "sender_id", None) == int(author_id)]
+            items = self._to_media_list(kept)
+            if items:
+                return items
+        admin_msgs = [
+            m
+            for m in replies
+            if (getattr(m, "sender_id", None) is not None and int(m.sender_id) < 0)
+            or bool(getattr(m, "post", False))
+        ]
+        admin_items = self._to_media_list(admin_msgs)
+        if admin_items:
+            return admin_items
+        all_items = self._to_media_list(replies)
+        return [i for i in all_items if i.kind == MediaKind.VIDEO] or all_items
+
+    async def resolve_link_bundle(self, url: str) -> ResolvedLinkResult:
         links = extract_telegram_links(url)
         if not links:
             single: TelegramLink | None = parse_telegram_link(url)
             if single is None:
-                return []
+                return ResolvedLinkResult(media=[])
             links = [single]
         collected: list[IncomingMedia] = []
         seen: set[tuple[int, int]] = set()
+        thread_candidates: list[IncomingMedia] = []
         entity_cache: dict[str | int, object] = {}
+        thread_cache: dict[tuple[str | int, int], tuple[list, str]] = {}
+        single_thread_post = len({(link.chat, int(link.message_id)) for link in links}) == 1
         for link in links:
             try:
                 entity = entity_cache.get(link.chat)
                 if entity is None:
                     entity = await self._resolve_entity(link.chat)
                     entity_cache[link.chat] = entity
+            except Exception as exc:  # noqa: BLE001 - unreadable link is a user-facing miss
+                self._log.warning("source link could not be resolved: %s", type(exc).__name__)
+                continue
+
+            if link.comment_id is not None:
+                tkey = (link.chat, int(link.message_id))
+                if tkey not in thread_cache:
+                    thread_cache[tkey] = await self._fetch_comment_thread(entity, link.message_id)
+                replies, post_caption = thread_cache[tkey]
+                target_msg = next(
+                    (m for m in replies if int(getattr(m, "id", 0) or 0) == int(link.comment_id)),
+                    None,
+                )
+                if target_msg is not None:
+                    grouped = getattr(target_msg, "grouped_id", None)
+                    if grouped:
+                        expanded = [m for m in replies if getattr(m, "grouped_id", None) == grouped]
+                        expanded.sort(key=lambda item: int(item.id))
+                    else:
+                        expanded = [target_msg]
+                else:
+                    target_msg = await self._fallback_single_comment(entity, link.message_id, link.comment_id)
+                    if target_msg is None:
+                        continue
+                    expanded = await self._expand(target_msg)
+                items = self._attach_discussion_context(
+                    self._to_media_list(expanded),
+                    link.chat,
+                    link.message_id,
+                    post_caption,
+                )
+                for item in items:
+                    key = (int(item.source_chat_id or 0), int(item.source_message_id or 0))
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    collected.append(item)
+                if single_thread_post and replies and not thread_candidates:
+                    thread_candidates = self._attach_discussion_context(
+                        self._filter_thread_author_media(
+                            replies,
+                            author_id=getattr(target_msg, "sender_id", None) if target_msg is not None else None,
+                        ),
+                        link.chat,
+                        link.message_id,
+                        post_caption,
+                    )
+                continue
+
+            try:
                 message = await self._client.get_messages(entity, ids=link.message_id)
             except Exception as exc:  # noqa: BLE001 - unreadable link is a user-facing miss
                 self._log.warning("source link could not be resolved: %s", type(exc).__name__)
                 continue
-            if message is None:
-                continue
-            for item in self._to_media_list(await self._expand(message)):
+            post_items = self._to_media_list(await self._expand(message)) if message is not None else []
+            if len(links) == 1 and message is not None:
+                replies_meta = getattr(message, "replies", None)
+                has_comments = bool(
+                    replies_meta
+                    and getattr(replies_meta, "comments", False)
+                    and int(getattr(replies_meta, "replies", 0) or 0) > 0
+                )
+                if has_comments or (not post_items and bool(getattr(message, "post", False))):
+                    replies, post_caption = await self._fetch_comment_thread(entity, link.message_id)
+                    if not post_caption:
+                        post_caption = str(getattr(message, "message", "") or "").strip()
+                    t_items = self._attach_discussion_context(
+                        self._filter_thread_author_media(replies),
+                        link.chat,
+                        link.message_id,
+                        post_caption,
+                    )
+                    if not post_items and t_items:
+                        post_items = t_items
+                    elif post_items and t_items:
+                        thread_candidates = t_items
+            for item in post_items:
                 key = (int(item.source_chat_id or 0), int(item.source_message_id or 0))
                 if key in seen:
                     continue
                 seen.add(key)
                 collected.append(item)
-        return collected
+
+        deduped_thread: list[IncomingMedia] = []
+        t_seen: set[tuple[int, int]] = set()
+        for item in thread_candidates:
+            key = (int(item.source_chat_id or 0), int(item.source_message_id or 0))
+            if key in t_seen:
+                continue
+            t_seen.add(key)
+            deduped_thread.append(item)
+        collected_keys = {(int(i.source_chat_id or 0), int(i.source_message_id or 0)) for i in collected}
+        thread_keys = {(int(i.source_chat_id or 0), int(i.source_message_id or 0)) for i in deduped_thread}
+        final_thread = deduped_thread if (deduped_thread and thread_keys != collected_keys) else []
+        return ResolvedLinkResult(media=collected, thread_media=final_thread)
+
+    async def resolve_link(self, url: str) -> list[IncomingMedia]:
+        return (await self.resolve_link_bundle(url)).media
 
     async def _expand(self, message):
         grouped = getattr(message, "grouped_id", None)
