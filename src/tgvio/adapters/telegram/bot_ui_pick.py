@@ -69,6 +69,10 @@ class BotPickUI:
         self._archive_enabled = bool(archive_enabled)
         self._sessions: dict[int, _PickSession] = {}
         self._dialogs_cache: dict[int, list[dict[str, object]]] = {}
+        self._link_inspector = None
+
+    def bind_link_inspector(self, inspector) -> None:
+        self._link_inspector = inspector
 
     def _state(self, user_id: int) -> _PickSession:
         state = self._sessions.get(user_id)
@@ -191,12 +195,17 @@ class BotPickUI:
             for pos, item in enumerate(visible, start=1):
                 picked = int(item.message_id) in state.selected
                 mark = "✓" if picked else "○"
-                icon = "🎬" if item.has_video else "🖼"
+                icon = "💬🎬" if (getattr(item, "comment_count", 0) > 0 and item.has_video) else ("🎬" if item.has_video else "🖼")
                 dur = fmt_duration(item.duration_seconds)
                 res = f"{item.height}p" if item.height else ""
-                count_tag = f"{item.video_count}视频" if item.video_count > 1 else (
-                    f"{item.item_count}项" if item.item_count > 1 else ""
-                )
+                if getattr(item, "comment_count", 0) > 0 and item.video_count > 0:
+                    count_tag = f"评论{item.video_count}视频"
+                elif item.video_count > 1:
+                    count_tag = f"{item.video_count}视频"
+                elif item.item_count > 1:
+                    count_tag = f"{item.item_count}项"
+                else:
+                    count_tag = ""
                 specs = " · ".join(part for part in (dur, fmt_bytes(item.size_bytes), res, count_tag) if part)
                 cap = _short(item.caption or f"消息 #{item.message_id}", 26)
                 flags = []
@@ -228,6 +237,16 @@ class BotPickUI:
                     sel_row = []
             if sel_row:
                 buttons.append(sel_row)
+            if self._link_inspector is not None:
+                drill_row: list[Any] = []
+                for pos, item in enumerate(visible, start=1):
+                    if item.item_count > 1 or getattr(item, "comment_count", 0) > 0:
+                        drill_row.append(Button.inline(f"📂 挑#{pos}单集", f"ui:pk:in:{pos - 1}".encode()))
+                        if len(drill_row) == 3:
+                            buttons.append(drill_row)
+                            drill_row = []
+                if drill_row:
+                    buttons.append(drill_row)
 
         # Progressive disclosure action dock
         if state.selected:
@@ -268,7 +287,13 @@ class BotPickUI:
         )
         return ("\n".join(lines), buttons)
 
-    async def handle_pick_action(self, user_id: int, parts: list[str]) -> tuple[str, tuple[str, list[list[Any]]]]:
+    async def handle_pick_action(
+        self,
+        user_id: int,
+        parts: list[str],
+        *,
+        chat_id: int = 0,
+    ) -> tuple[str, tuple[str, list[list[Any]]]]:
         """Process ``ui:pk:*`` callbacks. Returns ``(toast, (text, buttons))``."""
 
         state = self._state(user_id)
@@ -320,6 +345,21 @@ class BotPickUI:
                     count += 1
             state.selected.clear()
             return (f"已将 {count} 项标记为广告", await self.render_picker(user_id, refresh=True))
+        if action == "in" and len(parts) >= 2 and self._link_inspector is not None:
+            idx = int(parts[1])
+            if 0 <= idx < len(state.page_items):
+                mid, _fp = state.page_items[idx]
+                return (
+                    "已展开视频明细",
+                    await self._link_inspector.open_post_view(
+                        chat_id or user_id,
+                        user_id,
+                        state.source_index,
+                        mid,
+                        back_page=state.page,
+                    ),
+                )
+            return ("条目已过期，请刷新", await self.render_picker(user_id, refresh=True))
         if action == "go" and len(parts) >= 2:
             return await self._submit_selection(user_id, archive_only=(parts[1] == "arc"))
         return ("", self.render_channels(user_id))

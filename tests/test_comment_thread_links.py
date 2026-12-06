@@ -170,15 +170,15 @@ class CommentThreadLinksTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([i.source_message_id for i in b1.media], [195, 197])
         self.assertEqual(b1.thread_media, [])
 
-        # Case B: main post has cover photo -> media has cover, thread_media has comment videos
+        # Case B: main post has cover photo + comment videos -> returns comment videos directly (skips cover photo)
         cover_post = _photo_msg(
             921, -1002629604510, sender_id=-1002629604510, caption="封面主帖", post=True,
             replies=SimpleNamespace(comments=True, replies=2),
         )
         r2 = UserSourceReader(_CommentClient(post_msg=cover_post, replies=replies))
         b2 = await r2.resolve_link_bundle("https://t.me/zhyseseb/921")
-        self.assertEqual([i.source_message_id for i in b2.media], [921])
-        self.assertEqual([i.source_message_id for i in b2.thread_media], [195, 197])
+        self.assertEqual([i.source_message_id for i in b2.media], [195, 197])
+        self.assertEqual(b2.thread_media, [])
 
     async def test_downloader_falls_back_to_reply_to_when_direct_discussion_peer_fails(self) -> None:
         post_msg = SimpleNamespace(id=921, chat_id=-1002629604510, message="")

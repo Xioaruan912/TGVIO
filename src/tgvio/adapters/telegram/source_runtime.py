@@ -26,7 +26,13 @@ from telethon.errors import (
 
 from tgvio.config import Settings
 from tgvio.application.runtime_flags import RuntimeFlags
-from tgvio.adapters.telegram.user_source import SourceMediaSummary, UserSourceReader
+from tgvio.adapters.telegram.user_source import (
+    InspectableMediaItem,
+    LinkInspectionResult,
+    SourceMediaSummary,
+    UserSourceReader,
+)
+from tgvio.domain.telegram_links import normalize_chat_input
 
 _WHITELIST_FLAG = "source_chats"
 _AD_FLAG = "pick_ads"
@@ -753,9 +759,61 @@ class SourceCoordinator:
             except Exception:  # noqa: BLE001
                 pass
 
+    async def inspect_links(self, text: str) -> LinkInspectionResult | None:
+        if self._reader is None or not hasattr(self._reader, "inspect_links"):
+            return None
+        return await self._reader.inspect_links(text)
+
+    async def inspect_post(self, source_index: int, post_id: int) -> LinkInspectionResult | None:
+        target = self._chat_for(source_index)
+        if target is None or self._reader is None or not hasattr(self._reader, "inspect_post_items"):
+            return None
+        chat_id, _label = target
+        return await self._reader.inspect_post_items(chat_id, int(post_id))
+
+    async def fetch_inspectable_thumb(
+        self,
+        item: InspectableMediaItem,
+        target_dir: Path,
+        idx: int,
+    ) -> Path | None:
+        if self._reader is None or not hasattr(self._reader, "fetch_inspectable_thumb"):
+            return None
+        return await self._reader.fetch_inspectable_thumb(item, target_dir, idx)
+
+    async def ensure_chat_and_index(self, value: str) -> int:
+        entry = normalize_chat_input(value)
+        if not entry:
+            raise SourceLoginError("请输入 @频道名、频道链接或 -100 开头的 ID")
+        if self._reader is None or self._client is None:
+            raise SourceLoginError("请先登录个人来源账号")
+        low = entry.lower()
+        for idx, cid in enumerate(self._reader.ordered_chats()):
+            label = (self._reader.label_for(cid) or "").strip()
+            if label.lower() == low or str(cid) == entry:
+                return idx
+        try:
+            lookup: str | int = int(entry) if entry.lstrip("-").isdigit() else entry
+            entity = await self._reader._resolve_entity(lookup)
+            from telethon import utils
+
+            peer_id = int(utils.get_peer_id(entity))
+            for idx, cid in enumerate(self._reader.ordered_chats()):
+                if int(cid) == peer_id:
+                    return idx
+        except Exception:  # noqa: BLE001 - fall back to add_chat
+            pass
+        await self.add_chat(entry)
+        assert self._reader is not None
+        for idx, cid in enumerate(self._reader.ordered_chats()):
+            label = (self._reader.label_for(cid) or "").strip()
+            if label.lower() == low or str(cid) == entry:
+                return idx
+        return max(0, len(self._reader.ordered_chats()) - 1)
+
     # ------------------------------------------------------------- whitelist
     async def add_chat(self, value: str) -> str:
-        entry = (value or "").strip()
+        entry = normalize_chat_input(value)
         if not entry:
             raise SourceLoginError("请输入 @频道名 或 -100 开头的 ID")
         current = list(self.effective_chats())

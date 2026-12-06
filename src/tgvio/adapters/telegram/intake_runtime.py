@@ -39,7 +39,7 @@ from tgvio.domain.douyin import is_douyin_text
 from tgvio.domain.intake import SpoilerMode
 from tgvio.domain.job import Job
 from tgvio.domain.ppee_links import has_ppee_cloud_links
-from tgvio.domain.telegram_links import is_telegram_link
+from tgvio.domain.telegram_links import extract_telegram_channel, is_telegram_link
 from tgvio.observability import log_event
 
 
@@ -126,6 +126,8 @@ class TelethonIntakeRuntime(IntakeMediaMixin, IntakeManualMixin):
         self._ui = ui
         if hasattr(ui, "bind_quick_media_handler"):
             ui.bind_quick_media_handler(self.handle_quick_media_action)
+        if hasattr(ui, "bind_link_submit_handler"):
+            ui.bind_link_submit_handler(self.submit_inspected_media)
         tracker = getattr(ui, "live_tracker", None)
         if tracker is not None:
             self._live_tracker = tracker
@@ -228,7 +230,11 @@ class TelethonIntakeRuntime(IntakeMediaMixin, IntakeManualMixin):
                     )
             elif cmd == "/pick":
                 if self._ui is not None:
-                    await self._ui.send_picker(chat_id, sender_id)
+                    arg_rest = raw_text[len(parts[0]) :].strip()
+                    if arg_rest and hasattr(self._ui, "open_channel_browser"):
+                        await self._ui.open_channel_browser(chat_id, sender_id, arg_rest)
+                    else:
+                        await self._ui.send_picker(chat_id, sender_id)
                 else:
                     await self._safe_send(chat_id, "频道挑选功能尚未就绪。")
             elif cmd == "/115":
@@ -303,8 +309,17 @@ class TelethonIntakeRuntime(IntakeMediaMixin, IntakeManualMixin):
             await self._collect_manual(collection, [incoming])
             return
         if self._source_reader is not None and raw_text and is_telegram_link(raw_text):
+            if collection is None and self._ui is not None and hasattr(self._ui, "open_link_inspector"):
+                probing_msg = await self._safe_send(chat_id, "🔍 正在解析链接与评论区全部视频…")
+                if await self._ui.open_link_inspector(chat_id, sender_id, raw_text, existing_message=probing_msg):
+                    return
             await self._handle_telegram_link_input(chat_id, sender_id, raw_text, collection)
             return
+        if collection is None and self._ui is not None and raw_text and hasattr(self._ui, "open_channel_browser"):
+            ch_ref = extract_telegram_channel(raw_text)
+            if ch_ref:
+                await self._ui.open_channel_browser(chat_id, sender_id, ch_ref)
+                return
         if self._ui is not None and cloud_text and has_ppee_cloud_links(cloud_text):
             if await self._ui.handle_cloud_links(chat_id, cloud_text):
                 return
@@ -339,6 +354,24 @@ class TelethonIntakeRuntime(IntakeMediaMixin, IntakeManualMixin):
                 self._console_text("请先发送 /begin 开始手动收集，再转发视频、图片或链接，完成后发送 /end 提交。"),
             )
 
+    async def submit_inspected_media(self, chat_id: int, sender_id: int, media: list[IncomingMedia], mode: str) -> str:
+        if mode == "col":
+            key = (int(chat_id), int(sender_id))
+            col = self._manual_collections.get(key)
+            if col is None:
+                await self._begin_collection(key[0], key[1])
+                col = self._manual_collections.get(key)
+            if col is None:
+                return "⚠️ 启动 `/begin` 收集失败。"
+            await self._collect_manual(col, media)
+            return f"📥 已将 **{len(media)}** 个媒体加入 `/begin` 草稿。"
+        policy_extra = {"archive_only": True} if mode == "arc" else None
+        max_items = max(1, int(getattr(self._settings, "batch_max_items", 100)))
+        for start in range(0, len(media), max_items):
+            await self._accept_and_schedule(chat_id, sender_id, media[start : start + max_items], policy_extra=policy_extra)
+        label = "☁️ 仅存短视频网盘" if mode == "arc" else "📤 发频道 + 存短视频网盘"
+        return f"✅ 已提交 **{len(media)}** 个媒体（{label}）。"
+
     async def _handle_telegram_link_input(self, chat_id: int, sender_id: int, raw_text: str, collection) -> None:
         probing_msg = await self._safe_send(chat_id, "🔍 正在读取频道与评论区媒体…") if collection is None else None
         reader = self._source_reader
@@ -361,24 +394,21 @@ class TelethonIntakeRuntime(IntakeMediaMixin, IntakeManualMixin):
             return
         if collection is not None:
             await self._collect_manual(collection, media)
-            extra = [
-                i for i in thread_media
-                if (i.source_chat_id, i.source_message_id, i.source) not in collection.seen_keys
-            ] if (thread_media and self._ui is not None) else []
+            extra = (
+                [i for i in thread_media if (i.source_chat_id, i.source_message_id, i.source) not in collection.seen_keys]
+                if (thread_media and self._ui is not None)
+                else []
+            )
             if extra:
                 from telethon import Button
-                import secrets
-                import time
+                import secrets, time
                 token = secrets.token_hex(4)
                 self._quick_media_batches[token] = (time.monotonic(), int(chat_id), int(sender_id), list(extra))
                 self._quick_thread_batches[token] = list(extra)
                 await self._safe_send(
                     chat_id,
                     f"💬 同帖评论区还有 **{len(extra)}** 个同源媒体，是否一并加入 `/begin` 草稿？",
-                    buttons=[[
-                        Button.inline(f"📦 一并加入 ({len(extra)})", f"ui:qm:tcol:{token}".encode()),
-                        Button.inline("✕ 不用", f"ui:qm:ign:{token}".encode()),
-                    ]],
+                    buttons=[[Button.inline(f"📦 一并加入 ({len(extra)})", f"ui:qm:tcol:{token}".encode()), Button.inline("✕ 不用", f"ui:qm:ign:{token}".encode())]],
                 )
             return
         if self._ui is not None and hasattr(self._ui, "offer_quick_media"):

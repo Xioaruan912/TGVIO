@@ -14,10 +14,11 @@ from telethon import Button, events
 from telethon.errors import MessageNotModifiedError
 
 from tgvio.adapters.telegram.bot_ui_douyin import BotDouyinUI
+from tgvio.adapters.telegram.bot_ui_links import BotLinkInspectUI
 from tgvio.adapters.telegram.bot_ui_openlist import BotOpenListUI
 from tgvio.adapters.telegram.bot_ui_pick import BotPickUI, fmt_bytes, fmt_duration
 from tgvio.adapters.telegram.live_progress import LiveJobTracker, compact_job_status
-from tgvio.adapters.telegram.source_runtime import SourceCoordinator
+from tgvio.adapters.telegram.source_runtime import SourceCoordinator, SourceLoginError
 from tgvio.application.bot_control import BotControlError, BotControlService
 from tgvio.domain.progress import describe_progress_phase, format_progress_bar, format_transfer_line, progress_percent
 from tgvio.observability import log_event
@@ -99,6 +100,8 @@ class BotUIRouter:
         self._stealth_fn = stealth_fn
         self._quick_media_handler: Callable[[int, int, str, str], Awaitable[tuple[str, tuple[str, list[list[Any]]] | None]]] | None = None
         self._pick = BotPickUI(source, archive_enabled=control.archive_enabled)
+        self._links = BotLinkInspectUI(client, source, self._pick, archive_enabled=control.archive_enabled)
+        self._pick.bind_link_inspector(self._links)
         self._log = logging.getLogger("tgvio.telegram.ui")
 
     def _mask_private_path(self, raw_path: str) -> str:
@@ -114,6 +117,31 @@ class BotUIRouter:
         handler: Callable[[int, int, str, str], Awaitable[tuple[str, tuple[str, list[list[Any]]] | None]]],
     ) -> None:
         self._quick_media_handler = handler
+
+    def bind_link_submit_handler(
+        self,
+        handler: Callable[[int, int, list[Any], str], Awaitable[str]],
+    ) -> None:
+        self._links.bind_submit_handler(handler)
+
+    async def open_link_inspector(self, chat_id: int, sender_id: int, text: str, *, existing_message=None) -> bool:
+        return await self._links.open_from_links(chat_id, sender_id, text, existing_message=existing_message)
+
+    async def open_channel_browser(self, chat_id: int, sender_id: int, channel_ref: str) -> None:
+        if self._source is None or not self._source.active:
+            await self._client.send_message(chat_id, "⚠️ 请先在 `/pick` 中登录个人来源账号后再浏览频道视频。", link_preview=False)
+            return
+        probing = await self._client.send_message(chat_id, f"📺 正在加载频道 `{channel_ref}` 的视频列表…", link_preview=False)
+        try:
+            src_idx = await self._source.ensure_chat_and_index(channel_ref)
+            text, buttons = await self._pick.render_picker(sender_id, source_index=src_idx, page=0)
+        except SourceLoginError as exc:
+            text, buttons = (f"⚠️ 无法打开频道 `{channel_ref}`：{exc}", None)
+        clean_btns = buttons if buttons else None
+        try:
+            await self._client.edit_message(chat_id, getattr(probing, "id", probing), text, buttons=clean_btns, link_preview=False)
+        except Exception:  # noqa: BLE001
+            await self._client.send_message(chat_id, text, buttons=clean_btns, link_preview=False)
 
     @property
     def douyin(self) -> BotDouyinUI | None:
@@ -621,15 +649,19 @@ class BotUIRouter:
                     )
             elif section == "pk":
                 pk_sub = parts[2] if len(parts) > 2 else ""
-                if pk_sub in {"o", "p", "ref", "go"}:
+                if pk_sub in {"o", "p", "ref", "go", "in"}:
                     already_answered = True
                     if pk_sub == "go":
                         mode_hint = "仅存网盘" if len(parts) > 3 and parts[3] == "arc" else "发频道+存网盘"
                         hint = f"🚀 正在提交{mode_hint}任务…"
+                    elif pk_sub == "in":
+                        hint = "📂 正在展开该帖评论区视频…"
                     else:
                         hint = "🔍 正在读取频道视频列表…"
                     await event.answer(hint)
-                toast, view = await self._pick.handle_pick_action(sender_id, parts[2:])
+                toast, view = await self._pick.handle_pick_action(sender_id, parts[2:], chat_id=chat_id)
+            elif section == "lk":
+                toast, view, already_answered = await self._links.handle_action(chat_id, sender_id, parts[2:], event)
             elif section == "src":
                 src_sub = parts[2] if len(parts) > 2 else ""
                 if src_sub == "dl":

@@ -25,6 +25,21 @@ _TOKEN_RE = re.compile(
     r"(?:https?://)?(?:www\.)?(?:t\.me|telegram\.me|telegram\.dog)/[^\s<>\"']+|tg://[^\s<>\"']+",
     re.IGNORECASE,
 )
+_RESERVED_CHANNEL_HEADS = {
+    "c",
+    "s",
+    "joinchat",
+    "addstickers",
+    "addemoji",
+    "proxy",
+    "socks",
+    "share",
+    "iv",
+    "login",
+    "boost",
+}
+
+
 _RANGE_RE = re.compile(r"^(\d+)-(\d+)$")
 
 
@@ -73,6 +88,8 @@ def _parse_single_or_range(value: str, *, max_range: int = _MAX_RANGE_SPAN) -> l
     comment_raw = (query.get("comment") or [""])[0].strip()
 
     segments = [segment for segment in parts.path.split("/") if segment]
+    if len(segments) >= 3 and segments[0].lower() == "s":
+        segments = segments[1:]
     if len(segments) < 2:
         return []
     head = segments[0]
@@ -154,3 +171,46 @@ def extract_telegram_links(value: str | None, *, max_links: int = _MAX_RANGE_SPA
 
 def is_telegram_link(value: str | None) -> bool:
     return bool(extract_telegram_links(value, max_links=1))
+
+
+def extract_telegram_channel(value: str | None) -> str | None:
+    """Extract a bare channel ``@username`` from ``https://t.me/<user>`` (no post id)."""
+
+    text = (value or "").strip()
+    if not text or extract_telegram_links(text, max_links=1):
+        return None
+    for match in _TOKEN_RE.finditer(text):
+        token = match.group(0).strip().rstrip(".,;:!?)]}>")
+        parts = urlsplit(token if "://" in token else f"https://{token}")
+        if (parts.hostname or "").lower() not in _TME_HOSTS:
+            continue
+        segments = [seg for seg in parts.path.split("/") if seg]
+        if len(segments) >= 2 and segments[0].lower() == "s":
+            segments = segments[1:]
+        if len(segments) != 1:
+            continue
+        head = segments[0].lstrip("@")
+        if (
+            not head
+            or head.startswith("+")
+            or head.lower() in _RESERVED_CHANNEL_HEADS
+            or not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{3,63}", head)
+        ):
+            continue
+        return f"@{head}"
+    return None
+
+
+def normalize_chat_input(value: str | None) -> str:
+    """Normalize a channel URL, post URL, or ``@username`` into a chat ref string."""
+
+    raw = (value or "").strip()
+    if not raw:
+        return ""
+    links = extract_telegram_links(raw, max_links=1)
+    if links:
+        return str(links[0].chat)
+    channel = extract_telegram_channel(raw)
+    if channel:
+        return channel
+    return raw
