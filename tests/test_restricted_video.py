@@ -249,10 +249,10 @@ class CleanWebDavLayoutTests(unittest.IsolatedAsyncioTestCase):
                         return ArchiveRemoteStat(exists=True, size_bytes=stored_files[path])
                     return ArchiveRemoteStat(exists=False)
 
-                async def put_file(self, local: Path, remote: str, expected_size: int) -> ArchiveStoreReceipt:
+                async def put_file(self, local: Path, remote: str, expected_size: int, *, expected_sha256=None) -> ArchiveStoreReceipt:
                     del local
                     stored_files[remote] = expected_size
-                    return ArchiveStoreReceipt(remote_path=remote, size_bytes=expected_size, verification_method="size")
+                    return ArchiveStoreReceipt(remote_path=remote, size_bytes=expected_size, verification_method="put_ack")
 
                 async def put_bytes(self, data: bytes, remote: str, *, content_type: str = "") -> ArchiveStoreReceipt:
                     del content_type

@@ -20,6 +20,8 @@ from tgvio.adapters.telegram.bot_ui_pick import BotPickUI, fmt_bytes, fmt_durati
 from tgvio.adapters.telegram.live_progress import LiveJobTracker, compact_job_status
 from tgvio.adapters.telegram.source_runtime import SourceCoordinator, SourceLoginError
 from tgvio.application.bot_control import BotControlError, BotControlService
+from tgvio.application.intake import IncomingMedia
+from tgvio.application.link_drafts import LinkDraftStore, LinkSubmitResult
 from tgvio.domain.progress import describe_progress_phase, format_progress_bar, format_transfer_line, progress_percent
 from tgvio.observability import log_event
 
@@ -120,9 +122,16 @@ class BotUIRouter:
 
     def bind_link_submit_handler(
         self,
-        handler: Callable[[int, int, list[Any], str], Awaitable[str]],
+        handler: Callable[[int, int, list[IncomingMedia], str], Awaitable[LinkSubmitResult]],
     ) -> None:
         self._links.bind_submit_handler(handler)
+
+    def bind_link_draft_store(self, store: LinkDraftStore) -> None:
+        self._links.bind_draft_store(store)
+
+    async def resume_link_draft(self, chat_id: int, sender_id: int) -> None:
+        if self._authorized(sender_id):
+            await self._links.resume_latest(chat_id, sender_id)
 
     async def open_link_inspector(self, chat_id: int, sender_id: int, text: str, *, existing_message=None) -> bool:
         return await self._links.open_from_links(chat_id, sender_id, text, existing_message=existing_message)

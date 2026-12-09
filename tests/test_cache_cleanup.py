@@ -13,7 +13,7 @@ from tgvio.application.execution import PublishExecutionEngine
 from tgvio.application.intake import IncomingMedia, IntakeService
 from tgvio.application.job_runner import JobRunner
 from tgvio.application.orchestrator import JobOrchestrator
-from tgvio.domain.archive import ArchivePackageState, ArchivePolicy, ArchiveProfileSnapshot
+from tgvio.domain.archive import ARCHIVE_CONTENT_UNVERIFIED, ArchivePackageState, ArchivePolicy, ArchiveProfileSnapshot
 from tgvio.domain.job import JobState, MediaKind
 from tgvio.infrastructure.sqlite import SQLiteJobRepository
 from tests.test_archive_executor import MemoryArchiveTransport
@@ -117,6 +117,28 @@ class CacheCleanupTests(unittest.IsolatedAsyncioTestCase):
         ).cleanup(force=True)
         self.assertEqual(result.removed_jobs, 0)
         self.assertEqual(result.blocked_by_archive, 1)
+        self.assertTrue(local.exists())
+
+    async def test_best_effort_retains_cache_after_unverified_content_and_later_probe_failure(self) -> None:
+        job, local = await self._job_with_cache(JobState.SUCCEEDED)
+        package = await self.repo.save_archive_plan(
+            ArchivePlanner(profile=ArchiveProfileSnapshot(policy=ArchivePolicy.BEST_EFFORT)).plan(job)
+        )
+        cache = CacheCleanupService(self.repo, self.downloads, retention_hours=24)
+        await self.repo.update_archive_package_state(
+            package.id, ArchivePackageState.FAILED, event_type="archive_failed",
+            error_code=ARCHIVE_CONTENT_UNVERIFIED,
+            detail={"error_code": ARCHIVE_CONTENT_UNVERIFIED},
+        )
+        self.assertEqual((await cache.cleanup(force=True)).blocked_by_archive, 1)
+        await self.repo.update_archive_package_state(
+            package.id, ArchivePackageState.STAGING, event_type="archive_retry_requested",
+        )
+        await self.repo.update_archive_package_state(
+            package.id, ArchivePackageState.FAILED, event_type="archive_failed",
+            error_code="archive_probe_failed", detail={"error_code": "archive_probe_failed"},
+        )
+        self.assertEqual((await cache.cleanup(force=True)).blocked_by_archive, 1)
         self.assertTrue(local.exists())
 
     async def test_failed_required_archive_keeps_cache_but_best_effort_can_release_after_recovery_decision(self) -> None:

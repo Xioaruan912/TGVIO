@@ -15,6 +15,7 @@ import uuid
 from tgvio.domain.archive import (
     ArchiveCapabilities,
     ArchiveDeleteReceipt,
+    ArchiveEvidenceError,
     ArchiveRemoteStat,
     ArchiveStoreReceipt,
 )
@@ -29,3 +30,7 @@ class WebDavArchiveError(RuntimeError):
 
 class WebDavArchiveSafetyError(WebDavArchiveError):
     """The exact remote target no longer matches its durable receipt."""
+
+
+class WebDavArchiveEvidenceError(WebDavArchiveError, ArchiveEvidenceError):
+    """An ambiguous DAV result must not release the canonical local copy."""

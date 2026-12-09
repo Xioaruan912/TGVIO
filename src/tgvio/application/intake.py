@@ -80,6 +80,7 @@ class IntakeService:
         policy: dict[str, Any] | None = None,
         spoiler_mode: SpoilerMode | None = None,
         ask_timeout_seconds: int = 60,
+        allow_reopen: bool = True,
     ) -> IntakeAcceptResult:
         incoming = self._dedupe_batch(media)
         if not incoming:
@@ -114,7 +115,7 @@ class IntakeService:
             existing = await self._repository.lookup_intake_events(
                 tuple(key for key in keyed if key is not None)
             )
-            releasable = await self._releasable_keys(existing)
+            releasable = await self._releasable_keys(existing) if allow_reopen else set()
             blocked = {
                 key: job_id for key, job_id in existing.items() if key not in releasable
             }
@@ -177,6 +178,10 @@ class IntakeService:
             current = await self._repository.lookup_intake_events(
                 tuple(key for key, _item_index in events)
             )
+            if current and not allow_reopen:
+                # If only part of this chunk raced with another submission,
+                # filter those durable keys and keep attempting the remainder.
+                continue
             if current:
                 existing_job = await self._repository.get(next(iter(current.values())))
                 if existing_job is not None:

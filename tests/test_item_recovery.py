@@ -34,7 +34,7 @@ class SkippedItemRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.tmp.cleanup()
 
     async def test_migration_creates_parent_child_mapping(self) -> None:
-        self.assertEqual(self.repo.schema_status()["user_version"], 18)
+        self.assertEqual(self.repo.schema_status()["user_version"], 19)
         cursor = await self.repo._require().execute(
             "SELECT sql FROM sqlite_schema WHERE type='table' AND name='item_recovery_jobs'"
         )

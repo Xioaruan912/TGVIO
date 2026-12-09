@@ -26,6 +26,7 @@ from tgvio.adapters.telegram.bot_ui import (
     BTN_JOBS,
     BTN_PICK,
 )
+from tgvio.adapters.telegram.intake_links import IntakeLinkMixin
 from tgvio.adapters.telegram.intake_manual import IntakeManualMixin, _ManualCollection
 from tgvio.adapters.telegram.intake_media import IntakeMediaMixin
 from tgvio.application.intake import IncomingMedia, IntakeAcceptResult, IntakeService
@@ -52,7 +53,7 @@ class _PendingBatch:
     flush_task: asyncio.Task | None = None
 
 
-class TelethonIntakeRuntime(IntakeMediaMixin, IntakeManualMixin):
+class TelethonIntakeRuntime(IntakeMediaMixin, IntakeManualMixin, IntakeLinkMixin):
     def __init__(
         self,
         client: TelegramClient,
@@ -126,8 +127,7 @@ class TelethonIntakeRuntime(IntakeMediaMixin, IntakeManualMixin):
         self._ui = ui
         if hasattr(ui, "bind_quick_media_handler"):
             ui.bind_quick_media_handler(self.handle_quick_media_action)
-        if hasattr(ui, "bind_link_submit_handler"):
-            ui.bind_link_submit_handler(self.submit_inspected_media)
+        self._bind_link_ui(ui)
         tracker = getattr(ui, "live_tracker", None)
         if tracker is not None:
             self._live_tracker = tracker
@@ -273,6 +273,9 @@ class TelethonIntakeRuntime(IntakeMediaMixin, IntakeManualMixin):
                     await self._ui.send_jobs(chat_id, "running")
                 else:
                     await self._status_report(chat_id, sender_id)
+            elif cmd == "/linkdraft":
+                if self._ui is not None and hasattr(self._ui, "resume_link_draft"):
+                    await self._ui.resume_link_draft(chat_id, sender_id)
             elif cmd == "/begin":
                 await self._begin_collection(chat_id, sender_id)
             elif cmd == "/end":
@@ -353,24 +356,6 @@ class TelethonIntakeRuntime(IntakeMediaMixin, IntakeManualMixin):
                 chat_id,
                 self._console_text("请先发送 /begin 开始手动收集，再转发视频、图片或链接，完成后发送 /end 提交。"),
             )
-
-    async def submit_inspected_media(self, chat_id: int, sender_id: int, media: list[IncomingMedia], mode: str) -> str:
-        if mode == "col":
-            key = (int(chat_id), int(sender_id))
-            col = self._manual_collections.get(key)
-            if col is None:
-                await self._begin_collection(key[0], key[1])
-                col = self._manual_collections.get(key)
-            if col is None:
-                return "⚠️ 启动 `/begin` 收集失败。"
-            await self._collect_manual(col, media)
-            return f"📥 已将 **{len(media)}** 个媒体加入 `/begin` 草稿。"
-        policy_extra = {"archive_only": True} if mode == "arc" else None
-        max_items = max(1, int(getattr(self._settings, "batch_max_items", 100)))
-        for start in range(0, len(media), max_items):
-            await self._accept_and_schedule(chat_id, sender_id, media[start : start + max_items], policy_extra=policy_extra)
-        label = "☁️ 仅存短视频网盘" if mode == "arc" else "📤 发频道 + 存短视频网盘"
-        return f"✅ 已提交 **{len(media)}** 个媒体（{label}）。"
 
     async def _handle_telegram_link_input(self, chat_id: int, sender_id: int, raw_text: str, collection) -> None:
         probing_msg = await self._safe_send(chat_id, "🔍 正在读取频道与评论区媒体…") if collection is None else None
@@ -551,6 +536,8 @@ class TelethonIntakeRuntime(IntakeMediaMixin, IntakeManualMixin):
         policy_extra: dict | None = None,
         spoiler_mode: SpoilerMode | None = None,
         status_message=None,
+        announce: bool = True,
+        receipt_numbers: list[int] | None = None,
     ) -> tuple[int, int]:
         """Accept one batch and schedule it; returns ``(accepted_items, skipped_items)``.
 
@@ -568,16 +555,20 @@ class TelethonIntakeRuntime(IntakeMediaMixin, IntakeManualMixin):
         mode = spoiler_mode or preference.spoiler_mode
         if mode == SpoilerMode.ASK:  # asking needed a chat round-trip; the console has no such step
             mode = SpoilerMode.SOURCE
+        replay_options = {} if announce else {"allow_reopen": False}
         accepted: IntakeAcceptResult = await self._intake.accept_once(
             owner_id=int(owner_id),
             destination=self._settings.destination,
             media=batch,
             policy=policy,
             spoiler_mode=mode,
+            **replay_options,
         )
         if not accepted.created:
             log_event(self._log, logging.INFO, "intake.update.duplicate_suppressed",
                       job_id=accepted.job.id, item_count=len(batch))
+            if not announce:
+                return (0, len(batch))
             dup_text = "这些内容之前已经收到过，不会重复下载。"
             if status_message is not None and chat_id is not None and hasattr(self._client, "edit_message"):
                 try:
@@ -594,6 +585,16 @@ class TelethonIntakeRuntime(IntakeMediaMixin, IntakeManualMixin):
                 await self._safe_send(chat_id, dup_text)
             return (0, len(batch))
         job = accepted.job
+        if not announce:
+            self.schedule(job)
+            if receipt_numbers is not None:
+                try:
+                    number = await self._display_number(job.id)
+                    if number is not None:
+                        receipt_numbers.append(number)
+                except Exception:
+                    pass  # Optional display label cannot invalidate a durable acceptance.
+            return (len(job.items), max(0, len(batch) - len(job.items)))
         number = await self._display_number(job.id)
         log_event(self._log, logging.INFO, "intake.job.accepted", job_id=job.id, job_no=number,
                   item_count=len(job.items), archive_only=bool(policy.get("archive_only")),

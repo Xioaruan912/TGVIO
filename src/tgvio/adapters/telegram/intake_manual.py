@@ -185,7 +185,9 @@ class IntakeManualMixin:
                 pass
         await self._safe_send(chat_id, self._console_text("\n".join(lines)))
 
-    async def _collect_manual(self, collection: _ManualCollection, media: Iterable[IncomingMedia]) -> None:
+    async def _collect_manual(
+        self, collection: _ManualCollection, media: Iterable[IncomingMedia], *, durable: bool = False,
+    ) -> int:
         added = 0
         for item in media:
             dedupe_key = (item.source_chat_id, item.source_message_id, item.source)
@@ -194,18 +196,22 @@ class IntakeManualMixin:
             collection.seen_keys.add(dedupe_key)
             collection.media.append(item)
             added += 1
-        if added:
+        if added or durable:
             key = (collection.chat_id, collection.sender_id)
-            await self._persist_manual_collection(key)
-            self._schedule_collection_ack(key, collection)
+            await self._persist_manual_collection(key, strict=durable)
+            if not durable:
+                self._schedule_collection_ack(key, collection)
+        return added
 
     @staticmethod
     def _collection_flag_key(key: tuple[int, int]) -> str:
         return f"manual_collection:{key[0]}:{key[1]}"
 
-    async def _persist_manual_collection(self, key: tuple[int, int]) -> None:
+    async def _persist_manual_collection(self, key: tuple[int, int], *, strict: bool = False) -> None:
         repo = self._repository
         if repo is None or not hasattr(repo, "set_runtime_flag"):
+            if strict:
+                raise RuntimeError("manual draft storage unavailable")
             return
         collection = self._manual_collections.get(key)
         flag_key = self._collection_flag_key(key)
@@ -234,7 +240,9 @@ class IntakeManualMixin:
                 ],
             }
             await repo.set_runtime_flag(flag_key, json.dumps(payload, ensure_ascii=False))
-        except Exception as exc:  # noqa: BLE001 - best-effort persistence
+        except Exception as exc:  # noqa: BLE001 - best-effort for legacy /begin callers
+            if strict:
+                raise
             log_event(self._log, logging.WARNING, "intake.manual.persist_failed", exception_type=type(exc).__name__)
 
     async def _restore_manual_collections(self) -> None:

@@ -34,7 +34,9 @@ class ArchiveExecutor(ArchiveCommitMixin, ArchiveProbeMixin):
         except Exception as exc:
             await self._fail_package(
                 current,
-                code="archive_probe_failed",
+                code=ARCHIVE_CONTENT_UNVERIFIED if current.state in {
+                    ArchivePackageState.UPLOADING, ArchivePackageState.VERIFYING,
+                } else "archive_probe_failed",
                 exc=exc,
             )
             await self._record_probe_failure(current)
@@ -87,58 +89,47 @@ class ArchiveExecutor(ArchiveCommitMixin, ArchiveProbeMixin):
                 return committed
 
             if current.state == ArchivePackageState.VERIFYING:
-                await self._verify_final_package(current, capabilities)
-                if not is_clean_archive_layout(current):
-                    await self._write_complete_marker(current, capabilities)
-                committed = await self._repository.update_archive_package_state(
-                    current.id,
-                    ArchivePackageState.COMMITTED,
-                    event_type="archive_committed",
-                    detail={"commit_mode": capabilities.commit_mode},
-                    committed=True,
-                )
-                clear_live_archive_progress(current.job_id)
-                log_event(
-                    self._log,
-                    logging.INFO,
-                    "archive.execution.completed",
-                    package_id=current.id,
-                    job_id=current.job_id,
-                    commit_mode=capabilities.commit_mode,
-                    duration_ms=int((time.monotonic() - started_at) * 1000),
-                )
-                return committed
-
-            current = await self._enter_uploading(current, capabilities)
-            work_root = await self._work_root(current, capabilities)
-            if is_clean_archive_layout(current):
-                await self._transport.ensure_collection(work_root)
+                # VERIFYING was persisted before writing the manifest or moving
+                # the collection. Resume from staging if final output isn't there.
+                work_root = await self._work_root(current, capabilities)
+                if not await self._verify_objects(current, work_root, require_content=True, reconcile=True):
+                    raise ArchiveEvidenceError("archive verification checkpoint has missing media")
             else:
-                await self._transport.ensure_collection(f"{work_root}/media")
-            for obj in current.objects:
-                await self._store_object(current, obj, work_root)
+                current = await self._enter_uploading(current, capabilities)
+                work_root = await self._work_root(current, capabilities)
+                if is_clean_archive_layout(current):
+                    await self._transport.ensure_collection(work_root)
+                else:
+                    await self._transport.ensure_collection(f"{work_root}/media")
+                for obj in current.objects:
+                    await self._store_object(current, obj, work_root)
 
-            current = await self._repository.update_archive_package_state(
-                current.id,
-                ArchivePackageState.VERIFYING,
-                event_type="archive_verification_started",
-                detail={"commit_mode": capabilities.commit_mode},
-            )
-            set_live_archive_progress(
-                current.job_id,
-                JobProgress(
-                    job_id=current.job_id,
-                    phase="archiving",
-                    current=len(current.objects),
-                    total=len(current.objects),
-                    item_total=len(current.objects),
-                    detail_code="verifying",
-                ),
-            )
+                current = await self._repository.update_archive_package_state(
+                    current.id,
+                    ArchivePackageState.VERIFYING,
+                    event_type="archive_verification_started",
+                    detail={"commit_mode": capabilities.commit_mode},
+                )
+                set_live_archive_progress(
+                    current.job_id,
+                    JobProgress(
+                        job_id=current.job_id,
+                        phase="archiving",
+                        current=len(current.objects),
+                        total=len(current.objects),
+                        item_total=len(current.objects),
+                        detail_code="verifying",
+                    ),
+                )
             if not is_clean_archive_layout(current):
                 await self._write_manifest(current, work_root, capabilities)
             if capabilities.supports_move and work_root == current.staging_path:
-                await self._transport.move_collection(current.staging_path, current.remote_path)
+                try:
+                    await self._transport.move_collection(current.staging_path, current.remote_path)
+                except Exception as exc:
+                    # A lost MOVE response can mean either destination. Do not
+                    # overwrite either copy. A later execution may reconcile it.
+                    raise ArchiveEvidenceError("archive MOVE result could not be verified") from exc
             await self._verify_final_package(current, capabilities)
             if not is_clean_archive_layout(current):
                 await self._write_complete_marker(current, capabilities)
@@ -170,7 +161,10 @@ class ArchiveExecutor(ArchiveCommitMixin, ArchiveProbeMixin):
             }:
                 await self._fail_package(
                     refreshed,
-                    code="archive_execution_failed",
+                    code=(ARCHIVE_CONTENT_UNVERIFIED if (
+                        isinstance(exc, ArchiveEvidenceError)
+                        or refreshed.state == ArchivePackageState.VERIFYING
+                    ) else "archive_execution_failed"),
                     exc=exc,
                 )
             log_event(
@@ -261,13 +255,13 @@ class ArchiveExecutor(ArchiveCommitMixin, ArchiveProbeMixin):
         if is_clean_archive_layout(package):
             if package.objects:
                 first = package.objects[0]
-                final_probe = await self._transport.stat(
+                final_probe = await self._stat_archive(
                     f"{package.remote_path}/{first.remote_relpath}"
                 )
                 if final_probe.exists:
                     return package.remote_path
             return package.staging_path
-        final_manifest = await self._transport.stat(f"{package.remote_path}/manifest.json")
+        final_manifest = await self._stat_archive(f"{package.remote_path}/manifest.json")
         return package.remote_path if final_manifest.exists else package.staging_path
 
     async def _store_object(
@@ -279,41 +273,14 @@ class ArchiveExecutor(ArchiveCommitMixin, ArchiveProbeMixin):
         if obj.id is None:
             raise ArchiveExecutionError("durable archive object id is missing")
         remote_path = f"{work_root}/{obj.remote_relpath}"
-        remote = await self._transport.stat(remote_path)
-        resumable_states = {
-            ArchiveObjectState.UPLOADING,
-            ArchiveObjectState.VERIFYING,
-            ArchiveObjectState.STORED,
-            ArchiveObjectState.FAILED,
-        }
-        if (
-            obj.state in resumable_states
-            and remote.exists
-            and remote.size_bytes == obj.size_bytes
-        ):
-            if obj.state != ArchiveObjectState.STORED:
-                current = obj
-                if current.state != ArchiveObjectState.UPLOADING:
-                    current = await self._repository.update_archive_object_state(
-                        obj.id,
-                        ArchiveObjectState.UPLOADING,
-                        event_type="archive_object_reconciled",
-                        detail={"object_index": obj.object_index},
-                    )
-                await self._repository.update_archive_object_state(
-                    current.id or obj.id,
-                    ArchiveObjectState.STORED,
-                    event_type="archive_object_stored",
-                    verification_method="size",
-                    remote_etag=remote.etag,
-                    error_code=None,
-                    error_message=None,
-                    detail={
-                        "object_index": obj.object_index,
-                        "reused_remote": True,
-                        "verification_method": "size",
-                    },
+        remote = await self._stat_archive(remote_path)
+        if remote.exists:
+            if remote.is_collection or remote.size_bytes != obj.size_bytes:
+                raise ArchiveEvidenceError(
+                    f"archive existing object metadata conflicts at index {obj.object_index}"
                 )
+            await self._verify_existing_object(obj, remote_path)
+            await self._record_verified_object(obj, remote)
             log_event(
                 self._log,
                 logging.INFO,
@@ -374,6 +341,15 @@ class ArchiveExecutor(ArchiveCommitMixin, ArchiveProbeMixin):
                     local,
                     remote_path,
                     obj.size_bytes,
+                    expected_sha256=obj.sha256,
+                )
+            if (
+                receipt.remote_path != remote_path
+                or receipt.size_bytes != obj.size_bytes
+                or receipt.verification_method not in {"put_ack", "sha256"}
+            ):
+                raise ArchiveEvidenceError(
+                    f"archive object transfer did not provide reliable evidence at index {obj.object_index}"
                 )
         except Exception as exc:
             detail_msg = str(exc).strip()[:180] or "archive object transfer failed"

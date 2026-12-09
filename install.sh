@@ -173,7 +173,7 @@ GROUP_ARCHIVE=(
   "TGVIO_ARCHIVE_WEBDAV_PASSWORD|WebDAV 密码|secret_optional"
   "TGVIO_ARCHIVE_REMOTE_ROOT|远端目录|any"
   "TGVIO_ARCHIVE_POLICY|归档策略|choice|required,best_effort"
-  "TGVIO_ARCHIVE_LAYOUT|目录格式|choice|v1,v2"
+  "TGVIO_ARCHIVE_LAYOUT|目录格式|choice|clean,v1,v2"
 )
 GROUP_ADV=(
   "TGVIO_WORKER_CONCURRENCY|同时处理任务数|int_range|1:16"

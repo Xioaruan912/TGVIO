@@ -10,7 +10,9 @@ import time
 
 from tgvio.application.auto_recovery import archive_failure_waits_for_recovery
 from tgvio.application.ports import JobRepository
-from tgvio.domain.archive import ArchivePackageState, ArchivePolicy
+from tgvio.domain.archive import (
+    ARCHIVE_CONTENT_UNVERIFIED, ArchiveObjectState, ArchivePackageState, ArchivePolicy,
+)
 from tgvio.domain.job import Job, JobState
 from tgvio.observability import log_event
 
@@ -196,6 +198,21 @@ class CacheCleanupService:
         if package.state != ArchivePackageState.FAILED:
             return False
         if package.archive_policy == ArchivePolicy.REQUIRED:
+            return True
+        if package.error_code == ARCHIVE_CONTENT_UNVERIFIED or any(
+            obj.state in {
+                ArchiveObjectState.UPLOADING, ArchiveObjectState.VERIFYING,
+                ArchiveObjectState.STORED, ArchiveObjectState.FAILED,
+            }
+            for obj in package.objects
+        ):
+            return True
+        # Retry transitions replace the package error; a subsequent probe
+        # failure still does not resolve the earlier ambiguity.
+        if any(
+            event.detail.get("error_code") == ARCHIVE_CONTENT_UNVERIFIED
+            for event in await self._repository.list_archive_events(package.id)
+        ):
             return True
         return archive_failure_waits_for_recovery(job, package)
 

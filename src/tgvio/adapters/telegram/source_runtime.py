@@ -32,7 +32,7 @@ from tgvio.adapters.telegram.user_source import (
     SourceMediaSummary,
     UserSourceReader,
 )
-from tgvio.domain.telegram_links import normalize_chat_input
+from tgvio.domain.telegram_links import TelegramLink, normalize_chat_input
 
 _WHITELIST_FLAG = "source_chats"
 _AD_FLAG = "pick_ads"
@@ -763,6 +763,11 @@ class SourceCoordinator:
         if self._reader is None or not hasattr(self._reader, "inspect_links"):
             return None
         return await self._reader.inspect_links(text)
+
+    async def inspect_references(self, links: list[TelegramLink]) -> LinkInspectionResult | None:
+        if self._reader is None:
+            return None
+        return await self._reader.inspect_references(links)
 
     async def inspect_post(self, source_index: int, post_id: int) -> LinkInspectionResult | None:
         target = self._chat_for(source_index)

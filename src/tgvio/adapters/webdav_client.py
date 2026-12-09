@@ -46,6 +46,7 @@ class WebDavClientMixin:
         size: int,
         *,
         progress_callback=None,
+        expected_sha256: str | None = None,
     ) -> int:
         conn = self._connect()
         try:
@@ -53,16 +54,22 @@ class WebDavClientMixin:
             conn.putheader("Authorization", self._authorization)
             conn.putheader("Content-Length", str(size))
             conn.putheader("Content-Type", "application/octet-stream")
+            conn.putheader("If-None-Match", "*")
             conn.endheaders()
             sent = 0
+            digest = hashlib.sha256() if expected_sha256 is not None else None
             last_emit_at = 0.0
             last_emit_pct = -1
             if progress_callback is not None:
                 progress_callback(0, size)
             with local.open("rb") as handle:
                 while chunk := handle.read(self._chunk_bytes):
+                    if sent + len(chunk) > size:
+                        raise WebDavArchiveEvidenceError("canonical archive source grew during PUT")
                     conn.send(chunk)
                     sent += len(chunk)
+                    if digest is not None:
+                        digest.update(chunk)
                     if progress_callback is not None:
                         now = time.monotonic()
                         pct = int(sent * 100 / size) if size > 0 else -1
@@ -70,11 +77,45 @@ class WebDavClientMixin:
                             last_emit_at = now
                             last_emit_pct = pct
                             progress_callback(min(sent, size), size)
+            if sent != size or (digest is not None and digest.hexdigest() != expected_sha256):
+                raise WebDavArchiveEvidenceError("canonical archive source changed during PUT")
             if conn.sock is not None:
                 conn.sock.settimeout(self._response_timeout)
             response = conn.getresponse()
             response.read()
             return int(response.status)
+        finally:
+            conn.close()
+
+    def _get_remote_sha256_sync(self, remote_path: str, expected_size: int) -> str | None:
+        # Only the configured DAV origin is authoritative. Never forward its
+        # credentials to an alternate download origin or buffer a large response.
+        if expected_size < 0:
+            return None
+        absolute = self._absolute_path(remote_path)
+        conn = self._connect()
+        try:
+            conn.request("GET", self._quote_path(absolute), headers={
+                "Authorization": self._authorization,
+                "Accept-Encoding": "identity",
+            })
+            response = conn.getresponse()
+            if response.status != 200:
+                return None
+            encoding = response.getheader("Content-Encoding", "identity")
+            declared = response.getheader("Content-Length")
+            if str(encoding).lower() not in {"", "identity"} or (
+                declared is not None and self._optional_int(declared) != expected_size
+            ):
+                return None
+            digest = hashlib.sha256()
+            received = 0
+            while chunk := response.read(min(self._chunk_bytes, expected_size - received + 1)):
+                received += len(chunk)
+                if received > expected_size:
+                    return None
+                digest.update(chunk)
+            return digest.hexdigest() if received == expected_size else None
         finally:
             conn.close()
 

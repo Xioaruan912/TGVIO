@@ -493,6 +493,8 @@ class PublishTransport(Protocol):
 
 
 class ArchiveTransport(Protocol):
+    async def remote_sha256(self, remote_path: str, *, expected_size: int) -> str | None: ...
+
     async def probe(self) -> ArchiveCapabilities: ...
 
     async def ensure_collection(self, remote_path: str) -> None: ...
@@ -504,6 +506,8 @@ class ArchiveTransport(Protocol):
         local_path: Path,
         remote_path: str,
         expected_size: int,
+        *,
+        expected_sha256: str | None = None,
     ) -> ArchiveStoreReceipt: ...
 
     async def put_bytes(

@@ -7,6 +7,13 @@ import json
 from typing import Any
 
 
+ARCHIVE_CONTENT_UNVERIFIED = "archive_content_unverified"
+
+
+class ArchiveEvidenceError(RuntimeError):
+    """A remote archive operation/content could not be proven safe to accept."""
+
+
 class ArchivePackageState(StrEnum):
     PLANNED = "planned"
     STAGING = "staging"

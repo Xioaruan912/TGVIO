@@ -10,7 +10,11 @@ from telethon.tl.types import DocumentAttributeFilename, DocumentAttributeVideo
 from tgvio.adapters.telegram.bot_ui_links import BotLinkInspectUI
 from tgvio.adapters.telegram.bot_ui_pick import BotPickUI
 from tgvio.adapters.telegram.user_source import UserSourceReader
-from tgvio.domain.telegram_links import extract_telegram_channel, normalize_chat_input
+from tgvio.adapters.telegram.user_source_threads import InspectableMediaItem, LinkInspectionResult, LinkOutcome
+from tgvio.application.intake import IncomingMedia
+from tgvio.application.link_drafts import LinkSubmitResult
+from tgvio.domain.job import MediaKind
+from tgvio.domain.telegram_links import TelegramLink, extract_telegram_channel, normalize_chat_input
 
 
 def _vid(msg_id: int, chat_id: int, *, sender_id: int = -1005905968414, duration: int = 90, size: int = 10_485_760):
@@ -122,6 +126,33 @@ class VisualLinkPickerTests(unittest.IsolatedAsyncioTestCase):
         captured = await reader.capture_at(-1002629604510, 920)
         self.assertEqual([c.source_message_id for c in captured], [182, 184])
 
+    async def test_visual_batch_reports_missing_error_and_deferred_posts(self) -> None:
+        class Source(_MultiPostCommentClient):
+            async def get_messages(self, entity, ids=None):
+                if ids == 925:
+                    raise TimeoutError("synthetic provider timeout")
+                if ids == 928:
+                    return _vid(ids, -1002629604510)
+                return await super().get_messages(entity, ids=ids)
+
+        reader = UserSourceReader(Source(), allowed_chats=["@zhyseseb"])
+        await reader.prepare()
+        links = "\n".join(f"https://t.me/zhyseseb/{post}" for post in range(920, 930))
+        result = await reader.inspect_links(links)
+        self.assertEqual(
+            [(entry.link.message_id, entry.status) for entry in result.outcomes],
+            [(920, "resolved"), (921, "resolved"), (922, "no_media"), (923, "no_media"),
+             (924, "no_media"), (925, "error"), (926, "no_media"), (927, "no_media"),
+             (928, "deferred"), (929, "deferred")],
+        )
+        more = await reader.inspect_references(
+            [entry.link for entry in result.outcomes if entry.status == "deferred"],
+        )
+        self.assertEqual(
+            [(entry.link.message_id, entry.status) for entry in more.outcomes],
+            [(928, "resolved"), (929, "no_media")],
+        )
+
     async def test_bot_link_inspect_ui_toggle_preview_and_submit(self) -> None:
         client = _MultiPostCommentClient()
         reader = UserSourceReader(client, allowed_chats=["@zhyseseb"])
@@ -162,7 +193,7 @@ class VisualLinkPickerTests(unittest.IsolatedAsyncioTestCase):
 
         async def _on_submit(chat_id, sender_id, media, mode):
             submitted.append((chat_id, sender_id, [m.source_message_id for m in media], mode))
-            return f"ok:{len(media)}:{mode}"
+            return LinkSubmitResult(len(media), 0)
 
         bot_client = _FakeBotClient()
         src = _FakeSource()
@@ -198,4 +229,229 @@ class VisualLinkPickerTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(ans)
         self.assertEqual(deleted_ids, [(100, [501, 502])])
         self.assertEqual(submitted, [(100, 200, [184], "arc")])
-        self.assertEqual(view[0], "ok:1:arc")
+        self.assertIn("已加入网盘队列 1 项", view[0])
+
+
+class VisualLinkDurabilityTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        import tempfile
+
+        from tgvio.infrastructure.sqlite import SQLiteJobRepository
+
+        self.root = tempfile.TemporaryDirectory()
+        self.addCleanup(self.root.cleanup)
+        self.db = Path(self.root.name) / "draft.sqlite"
+        self.repo = SQLiteJobRepository(self.db)
+        await self.repo.open()
+        self.addAsyncCleanup(self.repo.close)
+        self.calls = []
+        self.sent = []
+        self.scheduled = []
+
+        def clip(i):
+            return InspectableMediaItem(
+                media=IncomingMedia(
+                    kind=MediaKind.VIDEO, source=f"telegram:-1001337:{i}", caption=f"Demo {i}",
+                    source_chat_id=-1001337, source_message_id=i,
+                    metadata={"source_type": "user_source", "user_source": True, "cookie": "private-sentinel"},
+                ),
+                post_id=i, comment_id=None, directly_targeted=True,
+                origin_chat_ref="@sample_channel", origin_title="课程", label=f"#{i}",
+                duration_seconds=20, width=320, height=240,
+            )
+
+        self.clip = clip
+
+        class Bot:
+            async def send_message(_self, chat_id, text, **options):
+                self.sent.append((chat_id, text, options.get("buttons")))
+                return SimpleNamespace(id=45)
+
+            async def edit_message(_self, chat_id, _msg, text, **options):
+                self.sent.append((chat_id, text, options.get("buttons")))
+
+        self.client = Bot()
+
+    def make_runtime(self, source, *, max_items=1):
+        from tgvio.adapters.telegram.bot_ui import BotUIRouter
+        from tgvio.adapters.telegram.intake_runtime import TelethonIntakeRuntime
+        from tgvio.application.intake import IntakeService
+
+        settings = SimpleNamespace(
+            worker_concurrency=1, batch_max_items=max_items, allowed_users=(42, 43),
+            destination="@approved_destination", archive_enabled=True,
+        )
+        runtime = TelethonIntakeRuntime(self.client, settings, IntakeService(self.repo), SimpleNamespace(repository=self.repo))
+        runtime.schedule = lambda job: self.scheduled.append(job.id)
+        runtime._source_reader = source
+        router = BotUIRouter(self.client, SimpleNamespace(archive_enabled=True), allowed_users=(42, 43), source=source)
+        runtime.attach_ui(router)
+        return runtime, router
+
+    async def message(self, runtime, text, *, chat=70, owner=42):
+        from telethon import events
+
+        event = SimpleNamespace(
+            chat_id=chat, sender_id=owner, raw_text=text,
+            message=SimpleNamespace(id=15, raw_text=text, media=None, photo=None, video=None, document=None),
+        )
+        try:
+            await runtime._on_message(event)
+        except events.StopPropagation:
+            pass
+
+    async def tap(self, router, command, *, chat=70, owner=42):
+        from telethon import events
+
+        answers, edits = [], []
+
+        async def answer(text="", **_):
+            answers.append(text)
+
+        async def edit(text, **options):
+            edits.append((text, options.get("buttons")))
+
+        event = SimpleNamespace(chat_id=chat, sender_id=owner, data=command, answer=answer, edit=edit)
+        try:
+            await router._on_callback(event)
+        except events.StopPropagation:
+            pass
+        return answers, edits
+
+    @staticmethod
+    def button(buttons, prefix):
+        return next(btn.data for row in buttons for btn in row if btn.data.startswith(prefix))
+
+    async def test_restart_restores_owner_scoped_selection_partial_submit_and_safe_retry(self):
+        import asyncio
+        from unittest.mock import patch
+
+        class Source:
+            active = True
+            awaiting = None
+
+            async def inspect_links(_self, _):
+                return LinkInspectionResult(
+                    [self.clip(i) for i in (11, 12, 13)], [("课程", "@sample_channel")], False,
+                )
+
+        runtime, router = self.make_runtime(Source())
+        await self.message(runtime, "https://t.me/sample_channel/11 https://t.me/sample_channel/12?secret=do-not-store")
+        buttons = self.sent[-1][2]
+        trigger = self.button(buttons, b"ui:lk:go:")
+        token = trigger.decode().split(":")[3]
+        self.assertLessEqual(len(trigger), 64)
+        _answers, selected = await self.tap(router, f"ui:lk:t:{token}:2".encode())  # Do not select item 13.
+        trigger = self.button(selected[-1][1], b"ui:lk:go:")
+        raw = await self.repo.get_link_draft(token, 70, 42, now=1)
+        self.assertNotIn("private-sentinel", raw)
+        self.assertNotIn("do-not-store", raw)
+        self.assertIsNone(await self.repo.get_link_draft(token, 71, 42, now=1))
+        self.assertIsNone(await self.repo.get_link_draft(token, 70, 43, now=1))
+        self.assertIsNone(await self.repo.get_link_draft(token, 70, 42, now=10**12))
+
+        # Restart both adapter and storage connection; the original callback
+        # remains usable solely by the same chat and owner.
+        await self.repo.close()
+        await self.repo.open()
+        runtime, router = self.make_runtime(Source())
+        for scope in ({"owner": 43}, {"chat": 71}, {"owner": 999}):
+            answers, edits = await self.tap(router, trigger, **scope)
+            self.assertTrue(answers)
+            self.assertFalse(edits)
+        await self.message(runtime, "/linkdraft")
+        self.assertIn("已选 **2**", self.sent[-1][1])
+
+        entered, release = asyncio.Event(), asyncio.Event()
+        orig_create = self.repo.create_with_intake_events
+        call_count = 0
+
+        async def blocked_second(*args, **kwargs):
+            nonlocal call_count
+            call_count += 1
+            if call_count == 2:
+                entered.set()
+                await release.wait()
+                raise OSError("synthetic intake failure")
+            return await orig_create(*args, **kwargs)
+
+        with patch.object(self.repo, "create_with_intake_events", side_effect=blocked_second):
+            working = asyncio.create_task(self.tap(router, trigger))
+            await asyncio.wait_for(entered.wait(), timeout=2)
+            answers, edits = await self.tap(router, trigger)
+            self.assertIn("正在处理", answers[0])
+            self.assertFalse(edits)
+            release.set()
+            _answers, edits = await working
+        self.assertIn("已加入网盘队列 1 项", edits[-1][0])
+        self.assertIn("#1", edits[-1][0])
+        self.assertIn("还有 1 项未确认", edits[-1][0])
+        self.assertEqual(call_count, 2)
+
+        _runtime, router = self.make_runtime(Source())
+        retry = self.button(edits[-1][1], b"ui:lk:go:")
+        old, _edits = await self.tap(router, trigger)
+        self.assertIn("勾选项已更新", old[0])
+        _answers, edits = await self.tap(router, retry)
+        self.assertIn("已加入网盘队列 1 项", edits[-1][0])
+        self.assertEqual(len(self.scheduled), 2)
+        jobs = await self.repo.list_recent(owner_id=42)
+        self.assertEqual(sorted(job.items[0].source_message_id for job in jobs), [11, 12])
+        self.assertTrue(all(job.policy["archive_only"] for job in jobs))
+        await self.tap(router, trigger)
+        self.assertEqual(len(await self.repo.list_recent(owner_id=42)), 2)
+
+    async def test_lost_draft_receipt_after_enqueue_does_not_enqueue_twice(self):
+        from unittest.mock import patch
+
+        class Source:
+            active = True
+            awaiting = None
+
+            async def inspect_links(_self, _):
+                return LinkInspectionResult([self.clip(8)], [], False)
+
+        runtime, router = self.make_runtime(Source())
+        await self.message(runtime, "https://t.me/sample_channel/8")
+        trigger = self.button(self.sent[-1][2], b"ui:lk:go:")
+        with patch.object(self.repo, "put_link_draft", side_effect=OSError("cannot save draft")):
+            _answers, edits = await self.tap(router, trigger)
+        self.assertIn("草稿回执未更新", edits[-1][0])
+        self.assertEqual(len(self.scheduled), 1)
+        _runtime, router = self.make_runtime(Source())
+        _answers, edits = await self.tap(router, trigger)
+        self.assertIn("加入网盘队列 0 项 · 已有记录 1 项", edits[-1][0])
+        self.assertEqual(len(self.scheduled), 1)
+
+    async def test_continue_and_retry_target_disjoint_references_and_keep_selection(self):
+        class Source:
+            active = True
+            awaiting = None
+
+            async def inspect_links(_self, _):
+                refs = [
+                    LinkOutcome(TelegramLink("@sample_channel", idx), status)
+                    for idx, status in [(11, "resolved"), (12, "no_media"), (13, "error"), (14, "deferred")]
+                ]
+                return LinkInspectionResult([self.clip(11)], [], False, refs)
+
+            async def inspect_references(_self, refs):
+                self.calls.append([ref.message_id for ref in refs])
+                return LinkInspectionResult(
+                    [self.clip(ref.message_id) for ref in refs],
+                    [], False, [LinkOutcome(ref, "resolved") for ref in refs],
+                )
+
+        runtime, router = self.make_runtime(Source())
+        await self.message(runtime, "https://t.me/sample_channel/11")
+        buttons = self.sent[-1][2]
+        more = self.button(buttons, b"ui:lk:more:")
+        retry = self.button(buttons, b"ui:lk:retry:")
+        clear = self.button(buttons, b"ui:lk:clr:")
+        await self.tap(router, clear)
+        _answers, edits = await self.tap(router, retry)
+        self.assertIn("无媒体 1 · 失败 0 · 待继续 1", edits[-1][0])
+        _answers, edits = await self.tap(router, more)
+        self.assertIn("共识别 **3** 个媒体 · 已选 **2**", edits[-1][0])
+        self.assertEqual(self.calls, [[13], [14]])
+        self.assertEqual(len(self.scheduled), 0)

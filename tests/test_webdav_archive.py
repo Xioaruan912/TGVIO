@@ -115,11 +115,12 @@ class WebDavArchiveTransportTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "unsafe"):
             transport._absolute_path("archive/../secret")
 
-    def test_lost_put_response_is_accepted_only_when_remote_size_is_confirmed(self) -> None:
+    def test_lost_put_response_is_accepted_only_when_remote_content_is_confirmed(self) -> None:
         class LostResponseTransport(ProbeFixtureTransport):
-            def __init__(self, *, confirmed: bool) -> None:
+            def __init__(self, *, confirmed: bool, payload: bytes = b"payload") -> None:
                 super().__init__(allow="GET, PUT, PROPFIND, MKCOL")
                 self.confirmed = confirmed
+                self.payload = payload
                 self._verify_attempts = 1
                 self._verify_interval_seconds = 0
 
@@ -128,6 +129,9 @@ class WebDavArchiveTransportTests(unittest.TestCase):
 
             def _stream_put_sync(self, local, absolute_path, size):
                 raise TimeoutError("response lost")
+
+            def _get_remote_sha256_sync(self, remote_path, expected_size):
+                return hashlib.sha256(self.payload).hexdigest()
 
             def _stat_sync(self, remote_path):
                 return ArchiveRemoteStat(
@@ -146,6 +150,11 @@ class WebDavArchiveTransportTests(unittest.TestCase):
             )
             self.assertEqual(receipt.size_bytes, 7)
             self.assertFalse(receipt.reused_remote)
+            self.assertEqual(receipt.verification_method, "sha256")
+            with self.assertRaises(WebDavArchiveError):
+                LostResponseTransport(confirmed=True, payload=b"outside")._put_file_sync(
+                    local, "archive/file.bin", 7,
+                )
             with self.assertRaises(WebDavArchiveError):
                 LostResponseTransport(confirmed=False)._put_file_sync(
                     local,
@@ -167,6 +176,9 @@ class WebDavArchiveTransportTests(unittest.TestCase):
             def _stream_put_sync(self, local, absolute_path, size):
                 raise TimeoutError("response lost")
 
+            def _get_remote_sha256_sync(self, remote_path, expected_size):
+                return hashlib.sha256(b"payload").hexdigest()
+
             def _stat_sync(self, remote_path):
                 self.stats += 1
                 if self.stats < 3:
@@ -181,6 +193,95 @@ class WebDavArchiveTransportTests(unittest.TestCase):
             self.assertEqual(transport.stats, 3)
             self.assertEqual(receipt.size_bytes, 7)
             self.assertEqual(receipt.etag, '"late"')
+
+    def test_acknowledged_put_does_not_hash_and_error_status_needs_matching_bytes(self) -> None:
+        class StatusTransport(ProbeFixtureTransport):
+            def __init__(self, status: int, *, payload: bytes = b"payload") -> None:
+                super().__init__(allow="GET, PUT, PROPFIND, MKCOL")
+                self._verify_attempts = 1
+                self.status = status
+                self.payload = payload
+                self.puts = 0
+                self.hashes = 0
+
+            def _ensure_parent_sync(self, remote_path):
+                return None
+
+            def _stream_put_sync(self, local, absolute_path, size, **_kwargs):
+                self.puts += 1
+                return self.status
+
+            def _stat_sync(self, remote_path):
+                return ArchiveRemoteStat(exists=True, size_bytes=7)
+
+            def _get_remote_sha256_sync(self, remote_path, expected_size):
+                self.hashes += 1
+                return hashlib.sha256(self.payload).hexdigest()
+
+        with TemporaryDirectory() as tmp:
+            src = Path(tmp) / "file.bin"
+            src.write_bytes(b"payload")
+            ack = StatusTransport(201)
+            self.assertEqual(ack._put_file_sync(src, "a/file.bin", 7).verification_method, "put_ack")
+            self.assertEqual(ack.hashes, 0)
+            ambiguous = StatusTransport(503)
+            self.assertEqual(ambiguous._put_file_sync(src, "a/file.bin", 7).verification_method, "sha256")
+            self.assertEqual((ambiguous.puts, ambiguous.hashes), (1, 1))
+            conflict = StatusTransport(503, payload=b"outside")
+            with self.assertRaises(WebDavArchiveError):
+                conflict._put_file_sync(src, "a/file.bin", 7)
+            self.assertEqual((conflict.puts, conflict.hashes), (1, 1))
+
+            # A local replacement with the same length must not replace the
+            # canonical digest from the durable plan when the response is lost.
+            src.write_bytes(b"outside")
+            changed = StatusTransport(503, payload=b"outside")
+            with self.assertRaises(WebDavArchiveError):
+                changed._put_file_sync(
+                    src, "a/file.bin", 7, expected_sha256=hashlib.sha256(b"payload").hexdigest(),
+                )
+            self.assertEqual((changed.puts, changed.hashes), (1, 1))
+
+    def test_remote_sha256_bounds_stream_and_rejects_short_or_partial_response(self) -> None:
+        import io
+
+        class Response:
+            def __init__(self, payload: bytes, *, status: int = 200):
+                self.reads = []
+                self.body = io.BytesIO(payload)
+                self.status = status
+
+            def getheader(self, name, default=None):
+                return default
+
+            def read(self, amount):
+                self.reads.append(amount)
+                return self.body.read(amount)
+
+        class Connection:
+            def __init__(self, response):
+                self.response = response
+
+            def request(self, method, path, headers):
+                assert method == "GET"
+
+            def getresponse(self):
+                return self.response
+
+            def close(self):
+                pass
+
+        transport = ProbeFixtureTransport(allow="GET")
+        transport._chunk_bytes = 3
+        for response, result in (
+            (Response(b"payload"), hashlib.sha256(b"payload").hexdigest()),
+            (Response(b"short"), None),
+            (Response(b"longer-payload"), None),
+            (Response(b"payload", status=206), None),
+        ):
+            transport._connect = lambda: Connection(response)
+            self.assertEqual(transport._get_remote_sha256_sync("a/file.bin", 7), result)
+            self.assertTrue(all(0 < n <= 3 for n in response.reads))
 
     def test_exact_file_delete_verifies_receipt_and_uses_if_match(self) -> None:
         class DeleteTransport(ProbeFixtureTransport):

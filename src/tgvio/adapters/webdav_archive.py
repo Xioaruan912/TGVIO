@@ -50,6 +50,9 @@ class WebDavArchiveTransport(WebDavClientMixin):
             self._capabilities = await asyncio.to_thread(self._probe_sync)
         return self._capabilities
 
+    async def remote_sha256(self, remote_path: str, *, expected_size: int) -> str | None:
+        return await asyncio.to_thread(self._get_remote_sha256_sync, remote_path, expected_size)
+
     async def ensure_collection(self, remote_path: str) -> None:
         await asyncio.to_thread(self._ensure_collection_sync, remote_path)
 
@@ -61,6 +64,8 @@ class WebDavArchiveTransport(WebDavClientMixin):
         local_path: Path,
         remote_path: str,
         expected_size: int,
+        *,
+        expected_sha256: str | None = None,
     ) -> ArchiveStoreReceipt:
         progress_cb = get_transfer_progress_callback()
         thread_progress: TransferProgressCallback | None = None
@@ -80,6 +85,7 @@ class WebDavArchiveTransport(WebDavClientMixin):
             remote_path,
             int(expected_size),
             thread_progress,
+            expected_sha256=expected_sha256,
         )
 
     async def put_bytes(
@@ -266,6 +272,8 @@ class WebDavArchiveTransport(WebDavClientMixin):
         remote_path: str,
         expected_size: int,
         progress_callback: TransferProgressCallback | None = None,
+        *,
+        expected_sha256: str | None = None,
     ) -> ArchiveStoreReceipt:
         if not local.is_file():
             raise FileNotFoundError(local)
@@ -274,63 +282,83 @@ class WebDavArchiveTransport(WebDavClientMixin):
             raise ValueError("local archive source size changed")
         self._ensure_parent_sync(remote_path)
         absolute = self._absolute_path(remote_path)
-        status: int | None = None
         attempts = max(1, int(self._request_attempts))
+        put_options = {}
+        if progress_callback is not None:
+            put_options["progress_callback"] = progress_callback
+        if expected_sha256 is not None:
+            put_options["expected_sha256"] = expected_sha256
         for attempt in range(attempts):
             try:
-                status = self._stream_put_sync(local, absolute, actual_size, progress_callback=progress_callback)
-            except Exception as exc:
-                verified = self._wait_for_expected_size_sync(remote_path, actual_size)
-                if verified.exists and verified.size_bytes == actual_size:
+                status = self._stream_put_sync(local, absolute, actual_size, **put_options)
+            except (OSError, http.client.HTTPException, WebDavArchiveError) as exc:
+                verified = self._verify_ambiguous_put_sync(local, remote_path, actual_size, expected_sha256)
+                if verified is not None:
+                    return verified
+                if attempt + 1 >= attempts:
+                    raise WebDavArchiveEvidenceError("WebDAV archive PUT result could not be verified") from exc
+            else:
+                if status in {200, 201, 204}:
+                    try:
+                        verified = self._wait_for_expected_size_sync(remote_path, actual_size)
+                    except (OSError, http.client.HTTPException) as exc:
+                        raise WebDavArchiveEvidenceError("WebDAV archive PUT size verification unavailable") from exc
+                    if verified.is_collection or not verified.exists or verified.size_bytes != actual_size:
+                        raise WebDavArchiveEvidenceError("WebDAV archive PUT failed size verification", status=status)
                     return ArchiveStoreReceipt(
                         remote_path=remote_path,
                         size_bytes=actual_size,
-                        verification_method="size",
+                        verification_method="put_ack",
                         etag=verified.etag,
-                        reused_remote=False,
                     )
-                if attempt + 1 < attempts and isinstance(exc, (OSError, http.client.HTTPException)):
-                    if self._retry_delay_seconds > 0:
-                        time.sleep(min(30.0, self._retry_delay_seconds * (2**attempt)))
-                    continue
-                if isinstance(exc, WebDavArchiveError):
-                    raise
-                raise WebDavArchiveError("WebDAV archive PUT result was not verifiable") from exc
-            if status in {200, 201, 204}:
-                break
-            if status in self._RETRYABLE_STATUSES and attempt + 1 < attempts:
-                verified = self._stat_sync(remote_path)
-                if verified.exists and verified.size_bytes == actual_size:
-                    return ArchiveStoreReceipt(
-                        remote_path=remote_path,
-                        size_bytes=actual_size,
-                        verification_method="size",
-                        etag=verified.etag,
-                        reused_remote=False,
-                    )
-                if self._retry_delay_seconds > 0:
-                    time.sleep(min(30.0, self._retry_delay_seconds * (2**attempt)))
-                continue
-            verified = self._wait_for_expected_size_sync(remote_path, actual_size)
-            if not (verified.exists and verified.size_bytes == actual_size):
-                raise WebDavArchiveError("WebDAV archive PUT failed", status=status)
+                verified = self._verify_ambiguous_put_sync(local, remote_path, actual_size, expected_sha256)
+                if verified is not None:
+                    return verified
+                if status not in self._RETRYABLE_STATUSES or attempt + 1 >= attempts:
+                    raise WebDavArchiveEvidenceError("WebDAV archive PUT result could not be verified", status=status)
+            if self._retry_delay_seconds > 0:
+                time.sleep(min(30.0, self._retry_delay_seconds * (2**attempt)))
+        raise AssertionError("archive PUT loop exhausted")
+
+    def _verify_ambiguous_put_sync(
+        self, local: Path, remote_path: str, size: int, expected_sha256: str | None,
+    ) -> ArchiveStoreReceipt | None:
+        try:
+            observed = None
+            for attempt in range(self._verify_attempts):
+                try:
+                    observed = self._stat_sync(remote_path)
+                except (OSError, http.client.HTTPException, WebDavArchiveError):
+                    observed = None
+                if observed is not None and observed.exists:
+                    break
+                if attempt + 1 < self._verify_attempts and self._verify_interval_seconds > 0:
+                    time.sleep(self._verify_interval_seconds)
+            if observed is None:
+                raise WebDavArchiveEvidenceError("WebDAV archive PUT target state unavailable")
+            if not observed.exists:
+                return None
+            if observed.is_collection or observed.size_bytes != size:
+                raise WebDavArchiveEvidenceError("WebDAV archive PUT has conflicting remote metadata")
+            remote_digest = self._get_remote_sha256_sync(remote_path, size)
+            if expected_sha256 is None:
+                digest = hashlib.sha256()
+                with local.open("rb") as source:
+                    while chunk := source.read(self._chunk_bytes):
+                        digest.update(chunk)
+                expected_sha256 = digest.hexdigest()
+            if remote_digest is None or remote_digest != expected_sha256:
+                raise WebDavArchiveEvidenceError("WebDAV archive PUT content could not be verified")
             return ArchiveStoreReceipt(
                 remote_path=remote_path,
-                size_bytes=actual_size,
-                verification_method="size",
-                etag=verified.etag,
-                reused_remote=False,
+                size_bytes=size,
+                verification_method="sha256",
+                etag=observed.etag,
             )
-        verified = self._wait_for_expected_size_sync(remote_path, actual_size)
-        if not (verified.exists and verified.size_bytes == actual_size):
-            raise WebDavArchiveError("WebDAV archive PUT failed size verification", status=status)
-        return ArchiveStoreReceipt(
-            remote_path=remote_path,
-            size_bytes=actual_size,
-            verification_method="size",
-            etag=verified.etag,
-            reused_remote=False,
-        )
+        except WebDavArchiveEvidenceError:
+            raise
+        except (OSError, http.client.HTTPException, WebDavArchiveError) as exc:
+            raise WebDavArchiveEvidenceError("WebDAV archive PUT content verification unavailable") from exc
 
     def _put_bytes_sync(
         self,
@@ -340,9 +368,12 @@ class WebDavArchiveTransport(WebDavClientMixin):
     ) -> ArchiveStoreReceipt:
         self._ensure_parent_sync(remote_path)
         existing = self._stat_sync(remote_path)
-        if existing.exists and existing.size_bytes == len(payload):
-            current = self._get_bytes_sync(remote_path, max(len(payload), 1))
-            if current == payload:
+        if existing.exists:
+            if (
+                not existing.is_collection
+                and existing.size_bytes == len(payload)
+                and self._get_bytes_sync(remote_path, max(len(payload), 1)) == payload
+            ):
                 return ArchiveStoreReceipt(
                     remote_path=remote_path,
                     size_bytes=len(payload),
@@ -350,12 +381,14 @@ class WebDavArchiveTransport(WebDavClientMixin):
                     etag=existing.etag,
                     reused_remote=True,
                 )
+            raise WebDavArchiveEvidenceError("WebDAV archive metadata already exists without matching content")
         status, _headers, _body = self._request_sync(
             "PUT",
             self._absolute_path(remote_path),
             body=payload,
             headers={
                 "Content-Type": content_type,
+                "If-None-Match": "*",
                 "Content-Length": str(len(payload)),
             },
         )
