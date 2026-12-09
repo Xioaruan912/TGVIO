@@ -41,7 +41,7 @@ LABEL org.opencontainers.image.revision=${APP_COMMIT} \
       io.tgvio.requirements-lock-sha256=${REQUIREMENTS_LOCK_SHA256}
 
 FROM runtime-base AS test
-COPY .dockerignore Dockerfile docker-compose.yml requirements.txt requirements.lock ./
+COPY .dockerignore Dockerfile docker-compose.yml install.sh requirements.txt requirements.lock ./
 COPY deploy ./deploy
 COPY src ./src
 COPY tests ./tests
