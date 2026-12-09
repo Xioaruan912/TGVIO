@@ -1477,6 +1477,29 @@ class FFmpegMediaTransformerTests(unittest.IsolatedAsyncioTestCase):
             )
             self.assertTrue(remuxed.is_file())
             self.assertGreater(remuxed.stat().st_size, 0)
+
+            # Verify faststart remux maps only primary video/audio (stripping proprietary data/audio tracks)
+            # and falls back cleanly to the original source if ffmpeg fails on an exotic container.
+            seen_cmds: list[tuple[str, ...]] = []
+
+            async def _fake_fail(*args, **_kwargs):
+                seen_cmds.append(tuple(str(a) for a in args))
+                return (1, "", "Could not find tag for codec none")
+
+            fallback_transformer = FFmpegMediaTransformer()
+            fallback_transformer._run = _fake_fail  # type: ignore[method-assign]
+            fallback_out = await fallback_transformer.remux_faststart(
+                source,
+                root / "work_fallback",
+                item_index=1,
+            )
+            self.assertEqual(fallback_out, source)
+            self.assertEqual(len(seen_cmds), 1)
+            self.assertIn("-map", seen_cmds[0])
+            self.assertIn("0:v:0", seen_cmds[0])
+            self.assertIn("0:a:0?", seen_cmds[0])
+            self.assertIn("-dn", seen_cmds[0])
+            self.assertIn("-sn", seen_cmds[0])
             thumbnail = await transformer.make_video_thumbnail(
                 source,
                 root / "work",

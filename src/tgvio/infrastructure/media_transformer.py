@@ -143,13 +143,19 @@ class FFmpegMediaTransformer:
         target_dir.mkdir(parents=True, exist_ok=True)
         suffix = source.suffix if source.suffix.lower() in {".mp4", ".mov"} else ".mp4"
         output = target_dir / f"faststart-{item_index}{suffix}"
-        code, _stdout, stderr = await self._run(
+        code, _stdout, _stderr = await self._run(
             self._ffmpeg_bin,
             "-y",
             "-v",
             "error",
             "-i",
             str(source),
+            "-map",
+            "0:v:0",
+            "-map",
+            "0:a:0?",
+            "-dn",
+            "-sn",
             "-c",
             "copy",
             "-movflags",
@@ -157,7 +163,8 @@ class FFmpegMediaTransformer:
             str(output),
         )
         if code != 0 or not output.is_file() or output.stat().st_size <= 0:
-            raise RuntimeError(f"faststart remux failed: {(stderr or 'unknown')[-500:]}")
+            output.unlink(missing_ok=True)
+            return source
         return output
 
     async def normalize_thumbnail(
@@ -271,7 +278,9 @@ class FFmpegMediaTransformer:
                     "-map",
                     "0:v:0",
                     "-map",
-                    "0:a?",
+                    "0:a:0?",
+                    "-dn",
+                    "-sn",
                     *codec_args,
                     "-f",
                     "segment",
